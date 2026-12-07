@@ -2,7 +2,8 @@
 """Export the 10/20-seed four-panel study in trail_participation's style.
 
 Read reviewed stake means and pointwise 95% Student-t intervals from plot_data.csv.
-For active relay percentages, recompute both statistics from the same runs.
+For active relay percentages, recompute both statistics from the exported seed
+values or the original run metrics.
 An explicit Fee-only exclusion option provides a labeled panel-b sensitivity
 preview, recomputing that series from the remaining seed rows at every fee.
 The shared exclusion option uses the same seed subset for all mechanisms while
@@ -61,7 +62,11 @@ def seed_values(
             continue
         x = float(row["x"])
         value = float(row["y"])
-        if active_relays and panel != "d":
+        if active_relays and panel != "d" and "active_relay_pct" in row:
+            value = float(row["active_relay_pct"])
+            if not 0 <= value <= 100:
+                raise ValueError(f"{panel}/{row['protocol']} at {x}: invalid active relay percentage")
+        elif active_relays and panel != "d":
             source = row["raw_source"]
             active, stakes, steady = relay_percentages(source)
             active_pct, stake = (active[int(x)], stakes[int(x)]) if panel == "a" else steady

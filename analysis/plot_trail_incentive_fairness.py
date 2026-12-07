@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import hashlib
 import json
 import math
@@ -476,9 +477,10 @@ def grouped_reinvestment(trajectory: list[dict[str, Any]]) -> list[dict[str, Any
     return output
 
 
-def read_reinvestment_changes(path: Path) -> list[dict[str, Any]]:
+def read_reinvestment_groups(path: Path, *, change: bool) -> list[dict[str, Any]]:
     runs: dict[tuple[str, int], dict[int, float]] = defaultdict(dict)
-    with path.open(newline="", encoding="utf-8") as handle:
+    open_csv = gzip.open if path.suffix == ".gz" else open
+    with open_csv(path, "rt", newline="", encoding="utf-8") as handle:
         for raw in csv.DictReader(handle):
             row = canonicalize_artifact(raw)
             key = (row["protocol"], int(row["seed_value"]))
@@ -491,7 +493,7 @@ def read_reinvestment_changes(path: Path) -> list[dict[str, Any]]:
     if runs.keys() != expected or any(samples.keys() != epochs for samples in runs.values()):
         raise ValueError("incomplete stake reinvestment trajectories")
     return grouped_reinvestment([
-        {"protocol": protocol, "epoch": epoch, "stake_gini": 100 * (gini - samples[0])}
+        {"protocol": protocol, "epoch": epoch, "stake_gini": 100 * (gini - samples[0]) if change else gini}
         for (protocol, _), samples in runs.items()
         for epoch, gini in samples.items()
     ])
@@ -849,14 +851,17 @@ def main() -> None:
     parser.add_argument("--reinvestment-root", type=Path, default=REINVESTMENT_ROOT)
     parser.add_argument("--processed-dir", type=Path, default=PROCESSED)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    parser.add_argument("--stake-gini-input", type=Path,
+                        help="Render stake Gini from a per-run trajectory CSV or CSV.GZ.")
     parser.add_argument("--stake-change-only", action="store_true",
                         help="Render the change from epoch 0 using the existing per-run trajectory CSV.")
     args = parser.parse_args()
 
-    if args.stake_change_only:
-        groups = read_reinvestment_changes(args.processed_dir / "trail_incentive_fairness_reinvestment_epochs.csv")
+    if args.stake_gini_input or args.stake_change_only:
+        trajectory = args.stake_gini_input or args.processed_dir / "trail_incentive_fairness_reinvestment_epochs.csv"
+        groups = read_reinvestment_groups(trajectory, change=args.stake_change_only)
         configure_style()
-        for path in render_stake_gini(groups, args.output_dir, change=True):
+        for path in render_stake_gini(groups, args.output_dir, change=args.stake_change_only):
             print(path)
         return
 

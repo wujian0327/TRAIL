@@ -733,7 +733,28 @@ def main() -> None:
     parser.add_argument("--raw-root", type=Path, default=RAW_ROOT)
     parser.add_argument("--processed-dir", type=Path, default=PROCESSED)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    parser.add_argument("--missed-slots-input", type=Path,
+                        help="Render missed-slot rates from a per-run outage CSV.")
     args = parser.parse_args()
+
+    if args.missed_slots_input:
+        run_rows = read_csv(args.missed_slots_input)
+        keys = [
+            (float(row["eta"]), float(row["offline_stake_target"]), int(row["seed_value"]))
+            for row in run_rows
+        ]
+        expected = {
+            (eta, target, seed)
+            for eta in EXPECTED_ETAS
+            for target in EXPECTED_TARGETS
+            for seed in EXPECTED_SEEDS
+        }
+        if len(keys) != len(expected) or set(keys) != expected:
+            raise ValueError("expected one outage run per eta, target, and seed")
+        configure_style()
+        for path in plot_missed(group_statistics(run_rows, []), run_rows, args.output_dir):
+            print(path)
+        return
 
     run_rows, epoch_rows = load_and_validate(args.raw_root)
     groups = group_statistics(run_rows, epoch_rows)

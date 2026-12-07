@@ -31,6 +31,8 @@ back/*
 results
 result
 /trail-artifact/
+!/paper-data/**/*.csv
+!/paper-data/bls_hop_latency/environment.json
 
 # Vendored Ethereum client forks should be tracked as source, including their
 # JSON fixtures, SVG assets, patches, and GitHub metadata.
