@@ -262,6 +262,14 @@ fn record_trail_tx_gossip_metadata_for_block<E: EthSpec, Payload: AbstractExecPa
     if inline_records.is_empty() {
         return vec![];
     }
+    let Ok(payload) = block.body().execution_payload() else {
+        return vec![];
+    };
+    let Some(transactions) = payload.transactions() else {
+        // A blinded header cannot resolve transaction indices. Credit is
+        // evaluated when the full execution payload is processed.
+        return vec![];
+    };
     if inline_records
         .iter()
         .any(|record| record.epoch > epoch.as_u64())
@@ -270,14 +278,19 @@ fn record_trail_tx_gossip_metadata_for_block<E: EthSpec, Payload: AbstractExecPa
     }
     let registry = trail_relay_public_registry();
     let verify_started = Instant::now();
-    let verified = verify_trail_inline_path_certificates(inline_records.as_ref(), registry, spec);
+    let verified = verify_trail_inline_path_certificates(
+        inline_records.as_ref(),
+        transactions,
+        registry,
+        spec,
+    );
     metrics::observe_duration(
         &state_processing_metrics::TRAIL_INLINE_EVIDENCE_VERIFY_SECONDS,
         verify_started.elapsed(),
     );
-    if !verified {
+    let Some(tx_hashes) = verified else {
         return record_trail_invalid_tx_gossip_metadata_evidence(epoch, inline_records.len(), spec);
-    }
+    };
 
     let stale_count = inline_records
         .iter()
@@ -285,8 +298,9 @@ fn record_trail_tx_gossip_metadata_for_block<E: EthSpec, Payload: AbstractExecPa
         .count();
     let inline_paths = inline_records
         .iter()
-        .filter(|record| record.epoch == epoch.as_u64())
-        .filter_map(trail_path_evidence_from_inline_record)
+        .zip(tx_hashes)
+        .filter(|(record, _)| record.epoch == epoch.as_u64())
+        .filter_map(|(record, tx_hash)| trail_path_evidence_from_inline_record(record, tx_hash))
         .collect::<Vec<_>>();
     let mut outcomes = if stale_count == 0 {
         Vec::new()
@@ -306,19 +320,19 @@ fn record_trail_tx_gossip_metadata_for_block<E: EthSpec, Payload: AbstractExecPa
 
 fn trail_path_evidence_from_inline_record<E: EthSpec>(
     record: &TrailInlineEvidenceRecord<E>,
+    tx_hash: Hash256,
 ) -> Option<TrailPathEvidence> {
     let path = record
         .relay_path
         .iter()
         .copied()
-        .map(usize::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+        .map(usize::from)
+        .collect::<Vec<_>>();
     if path.is_empty() {
         return None;
     }
     Some(TrailPathEvidence {
-        tx_hash: hash256_hex(record.tx_hash),
+        tx_hash: hash256_hex(tx_hash),
         path,
         fee_budget_wei: record.priority_fee_wei,
         irrecoverable_cost_wei: record.irrecoverable_cost_wei,
@@ -327,61 +341,71 @@ fn trail_path_evidence_from_inline_record<E: EthSpec>(
 
 fn verify_trail_inline_path_certificates<E: EthSpec>(
     records: &[TrailInlineEvidenceRecord<E>],
+    transactions: &Transactions<E>,
     registry: &TrailRelayPublicRegistry,
     spec: &ChainSpec,
-) -> bool {
+) -> Option<Vec<Hash256>> {
     if records.is_empty() {
-        return true;
+        return Some(vec![]);
     }
     let evidence_work_units = records.iter().fold(0u64, |work, record| {
         work.saturating_add(record.relay_path.len() as u64)
     });
     if evidence_work_units > spec.trail_config.evidence_work_limit {
-        return false;
+        return None;
     }
     if records.len() > spec.trail_config.max_paths_per_block as usize {
-        return false;
+        return None;
     }
-    let mut transactions = HashSet::new();
+    let mut seen = HashSet::with_capacity(records.len());
+    let mut tx_hashes = Vec::with_capacity(records.len());
+    let mut block_bls_time = Duration::ZERO;
     for record in records {
         if record.relay_path.is_empty()
             || record.relay_path.len() > spec.trail_config.max_path_evidence_len as usize
-            || !transactions.insert(record.tx_hash)
         {
-            return false;
+            return None;
         }
-        let Some(signature) = trail_inline_aggregate_signature(record) else {
-            return false;
-        };
-        let Ok(signature) = blst::min_sig::Signature::from_bytes(&signature) else {
-            return false;
-        };
-        let Some(path_keys) = trail_inline_path_keys(record, registry) else {
-            return false;
-        };
-        let Some((statements, pubkeys)) =
-            trail_inline_path_messages(record, &path_keys, spec.deposit_chain_id)
-        else {
-            return false;
-        };
+        let tx_hash =
+            TrailInlineEvidenceRecord::<E>::transaction_hash_at(transactions, record.tx_index)?;
+        if !seen.insert(tx_hash) {
+            return None;
+        }
+        tx_hashes.push(tx_hash);
+        let signature = trail_inline_aggregate_signature(record)?;
+        let signature = blst::min_sig::Signature::from_bytes(&signature).ok()?;
+        let path_keys = trail_inline_path_keys(record, registry)?;
+        let (statements, pubkeys) =
+            trail_inline_path_messages(record, tx_hash, &path_keys, spec.deposit_chain_id)?;
         let messages = statements
             .iter()
             .map(|message| message.as_slice())
             .collect::<Vec<_>>();
         // The registry cache validates public keys once; each path signature is
         // still checked independently, including its subgroup check.
-        if signature.aggregate_verify(
+        let bls_started = Instant::now();
+        let verification = signature.aggregate_verify(
             true,
             &messages,
             TRAIL_TX_PATH_DOMAIN.as_bytes(),
             &pubkeys,
             false,
-        ) != blst::BLST_ERROR::BLST_SUCCESS
-        {
-            return false;
+        );
+        let bls_time = bls_started.elapsed();
+        block_bls_time = block_bls_time.saturating_add(bls_time);
+        metrics::observe_duration(
+            &state_processing_metrics::TRAIL_PATH_BLS_VERIFY_SECONDS,
+            bls_time,
+        );
+        if verification != blst::BLST_ERROR::BLST_SUCCESS {
+            return None;
         }
     }
-    true
+    metrics::observe_duration(
+        &state_processing_metrics::TRAIL_BLOCK_BLS_VERIFY_SECONDS,
+        block_bls_time,
+    );
+    Some(tx_hashes)
 }
 
 fn trail_inline_aggregate_signature<E: EthSpec>(
@@ -400,12 +424,13 @@ fn trail_inline_path_keys<'a, E: EthSpec>(
     record
         .relay_path
         .iter()
-        .map(|index| {
-            if !identities.insert(*index) {
+        .map(|&index| {
+            if !identities.insert(index) {
                 return None;
             }
-            let address =
-                normalize_trail_relay_address(&registry.address_for_validator(*index, None))?;
+            let address = normalize_trail_relay_address(
+                &registry.address_for_validator(u64::from(index), None),
+            )?;
             let (address, key) = cache.get_key_value(&address)?;
             if !addresses.insert(address) {
                 return None;
@@ -417,6 +442,7 @@ fn trail_inline_path_keys<'a, E: EthSpec>(
 
 fn trail_inline_path_messages<'a, E: EthSpec>(
     record: &TrailInlineEvidenceRecord<E>,
+    tx_hash: Hash256,
     keys: &[&'a TrailCachedPublicKey],
     chain_id: u64,
 ) -> Option<(Vec<[u8; 32]>, Vec<&'a blst::min_sig::PublicKey>)> {
@@ -425,7 +451,7 @@ fn trail_inline_path_messages<'a, E: EthSpec>(
     input.extend_from_slice(TRAIL_TX_PATH_DOMAIN.as_bytes());
     input.extend_from_slice(&chain_id.to_be_bytes());
     input.extend_from_slice(&record.epoch.to_be_bytes());
-    input.extend_from_slice(record.tx_hash.as_ref());
+    input.extend_from_slice(tx_hash.as_ref());
     input.extend_from_slice(&origin.identity_hash);
     let capacity = keys.len().saturating_mul(2).saturating_sub(1);
     let mut statements = Vec::with_capacity(capacity);
@@ -435,7 +461,7 @@ fn trail_inline_path_messages<'a, E: EthSpec>(
     input.clear();
     input.extend_from_slice(TRAIL_TX_PATH_DOMAIN.as_bytes());
     input.extend_from_slice(&chain_id.to_be_bytes());
-    input.extend_from_slice(record.tx_hash.as_ref());
+    input.extend_from_slice(tx_hash.as_ref());
     input.extend_from_slice(&record.epoch.to_be_bytes());
     input.extend_from_slice(&origin.identity_hash);
     let mut prefix = sha256_array(&input);
@@ -1488,13 +1514,13 @@ mod trail_tx_gossip_tests {
     }
 
     fn inline_record(
-        tx_hash: [u8; 32],
+        tx_index: u32,
         epoch: u64,
-        relay_path: Vec<u64>,
+        relay_path: Vec<u8>,
         aggregate_signature: [u8; 48],
     ) -> TrailInlineEvidenceRecord<MinimalEthSpec> {
         TrailInlineEvidenceRecord {
-            tx_hash: Hash256::from_slice(&tx_hash),
+            tx_index,
             epoch,
             priority_fee_wei: 42_000,
             irrecoverable_cost_wei: 21_000,
@@ -1508,7 +1534,18 @@ mod trail_tx_gossip_tests {
     fn trail_inline_block_aggregate_verifies_and_rejects_tampering() {
         let chain_id = 7_032_030;
         let epoch = 9;
-        let tx_hash = [0x51; 32];
+        let transactions = ssz_types::VariableList::new(
+            (0x51..=0x53)
+                .map(|tag| ssz_types::VariableList::new(vec![0x02, tag]).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let hash_at = |index| {
+            *TrailInlineEvidenceRecord::<MinimalEthSpec>::transaction_hash_at(&transactions, index)
+                .unwrap()
+                .as_ref()
+        };
+        let tx_hash = hash_at(0);
         let origin = secret(b"trail lighthouse inline origin key material");
         let receiver = secret(b"trail lighthouse inline receiver key material");
         let origin_pubkey = origin.sk_to_pk().to_bytes();
@@ -1554,22 +1591,43 @@ mod trail_tx_gossip_tests {
         spec.deposit_chain_id = chain_id;
         spec.trail_config = TrailConfig::devnet_enabled_at(Epoch::new(0));
 
-        let record = inline_record(tx_hash, epoch, vec![0, 1], aggregate);
-        assert!(verify_trail_inline_path_certificates(
-            &[record.clone()],
-            &registry,
-            &spec
-        ));
+        let record = inline_record(0, epoch, vec![0, 1], aggregate);
+        assert!(
+            verify_trail_inline_path_certificates(
+                &[record.clone()],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
+
+        let mut swapped = transactions.iter().cloned().collect::<Vec<_>>();
+        swapped.swap(0, 2);
+        let swapped = ssz_types::VariableList::new(swapped).unwrap();
+        assert!(
+            verify_trail_inline_path_certificates(
+                std::slice::from_ref(&record),
+                &swapped,
+                &registry,
+                &spec,
+            )
+            .is_none()
+        );
 
         let mut work_limited_spec = spec.clone();
         work_limited_spec.trail_config.evidence_work_limit = 1;
-        assert!(!verify_trail_inline_path_certificates(
-            &[record.clone()],
-            &registry,
-            &work_limited_spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[record.clone()],
+                &transactions,
+                &registry,
+                &work_limited_spec
+            )
+            .is_some()
+        );
 
-        let origin_only_tx_hash = [0x52; 32];
+        let origin_only_tx_hash = hash_at(1);
         let origin_only_statement =
             origin_statement(chain_id, epoch, &origin_only_tx_hash, &origin_address);
         let origin_only_signature =
@@ -1584,30 +1642,33 @@ mod trail_tx_gossip_tests {
             .expect("mixed aggregate signature should build")
             .to_signature()
             .to_bytes();
-        let relayed_record = inline_record(tx_hash, epoch, vec![0, 1], aggregate);
-        let origin_only_record = inline_record(
-            origin_only_tx_hash,
-            epoch,
-            vec![0],
-            origin_only_signature.to_bytes(),
-        );
+        let relayed_record = inline_record(0, epoch, vec![0, 1], aggregate);
+        let origin_only_record = inline_record(1, epoch, vec![0], origin_only_signature.to_bytes());
         assert_ne!(
             relayed_record.aggregate_signature,
             origin_only_record.aggregate_signature
         );
         // A legacy block-wide aggregate must not authenticate either path independently.
-        assert!(!verify_trail_inline_path_certificates(
-            &[inline_record(tx_hash, epoch, vec![0, 1], mixed_aggregate)],
-            &registry,
-            &spec
-        ));
-        assert!(verify_trail_inline_path_certificates(
-            &[relayed_record, origin_only_record],
-            &registry,
-            &spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[inline_record(0, epoch, vec![0, 1], mixed_aggregate)],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
+        assert!(
+            verify_trail_inline_path_certificates(
+                &[relayed_record, origin_only_record],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
 
-        let reverse_hash = [0x53; 32];
+        let reverse_hash = hash_at(2);
         let reverse_addresses = vec![receiver_address.clone(), origin_address.clone()];
         let reverse_origin = origin_statement(chain_id, epoch, &reverse_hash, &receiver_address);
         let reverse_prefix = chain_value(&reverse_hash, chain_id, epoch, &reverse_addresses, 0);
@@ -1623,82 +1684,125 @@ mod trail_tx_gossip_tests {
             .unwrap()
             .to_signature()
             .to_bytes();
-        let reverse_record = inline_record(reverse_hash, epoch, vec![1, 0], reverse_signature);
+        let reverse_record = inline_record(2, epoch, vec![1, 0], reverse_signature);
         assert_ne!(
             record.aggregate_signature,
             reverse_record.aggregate_signature
         );
-        assert!(verify_trail_inline_path_certificates(
-            &[record.clone(), reverse_record.clone()],
-            &registry,
-            &spec
-        ));
-        assert!(!verify_trail_inline_path_certificates(
-            &[record.clone(), record.clone()],
-            &registry,
-            &spec
-        ));
+        assert!(
+            verify_trail_inline_path_certificates(
+                &[record.clone(), reverse_record.clone()],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[record.clone(), record.clone()],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
         let mut broken_reverse = reverse_record;
         broken_reverse.epoch = epoch.saturating_add(1);
-        assert!(!verify_trail_inline_path_certificates(
-            &[record.clone(), broken_reverse],
-            &registry,
-            &spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[record.clone(), broken_reverse],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
 
         let mut wrong_epoch = record.clone();
         wrong_epoch.epoch = epoch.saturating_add(1);
         let mut wrong_transaction = record.clone();
-        wrong_transaction.tx_hash = Hash256::from_slice(&[0x99; 32]);
-        let repeated = inline_record(tx_hash, epoch, vec![0, 1, 0], aggregate);
-        let empty = inline_record(tx_hash, epoch, vec![], aggregate);
-        for invalid in [wrong_epoch, wrong_transaction, repeated, empty] {
-            assert!(!verify_trail_inline_path_certificates(
-                &[invalid],
-                &registry,
-                &spec
-            ));
+        wrong_transaction.tx_index = 1;
+        let mut out_of_bounds = record.clone();
+        out_of_bounds.tx_index = 3;
+        let repeated = inline_record(0, epoch, vec![0, 1, 0], aggregate);
+        let empty = inline_record(0, epoch, vec![], aggregate);
+        for invalid in [
+            wrong_epoch,
+            wrong_transaction,
+            out_of_bounds,
+            repeated,
+            empty,
+        ] {
+            assert!(
+                !verify_trail_inline_path_certificates(&[invalid], &transactions, &registry, &spec)
+                    .is_some()
+            );
         }
         let mut short_spec = spec.clone();
         short_spec.trail_config.max_path_evidence_len = 1;
-        assert!(!verify_trail_inline_path_certificates(
-            &[record.clone()],
-            &registry,
-            &short_spec
-        ));
-        assert!(!verify_trail_inline_path_certificates(
-            &vec![record.clone(); 1025],
-            &registry,
-            &spec
-        ));
-        assert!(verify_trail_inline_path_certificates::<MinimalEthSpec>(
-            &[],
-            &registry,
-            &spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[record.clone()],
+                &transactions,
+                &registry,
+                &short_spec
+            )
+            .is_some()
+        );
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &vec![record.clone(); 1025],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
+        assert!(
+            verify_trail_inline_path_certificates::<MinimalEthSpec>(
+                &[],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
 
-        let tampered_path = inline_record(tx_hash, epoch, vec![1, 0], aggregate);
-        assert!(!verify_trail_inline_path_certificates(
-            &[tampered_path],
-            &registry,
-            &spec
-        ));
+        let tampered_path = inline_record(0, epoch, vec![1, 0], aggregate);
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[tampered_path],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
 
-        let unknown_relay = inline_record(tx_hash, epoch, vec![0, 2], aggregate);
-        assert!(!verify_trail_inline_path_certificates(
-            &[unknown_relay],
-            &registry,
-            &spec
-        ));
+        let unknown_relay = inline_record(0, epoch, vec![0, 2], aggregate);
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[unknown_relay],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
 
         let mut bad_signature = aggregate;
         bad_signature[0] ^= 0x01;
-        let bad_signature_record = inline_record(tx_hash, epoch, vec![0, 1], bad_signature);
-        assert!(!verify_trail_inline_path_certificates(
-            &[bad_signature_record],
-            &registry,
-            &spec
-        ));
+        let bad_signature_record = inline_record(0, epoch, vec![0, 1], bad_signature);
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[bad_signature_record],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
     }
 
     #[test]

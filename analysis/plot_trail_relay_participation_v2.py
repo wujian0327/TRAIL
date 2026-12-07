@@ -115,7 +115,7 @@ def render(data_file: Path, output: Path, *, panels: str = "abcd",
             x = [float(row["x"]) for row in points]
             means = [float(row["y"]) for row in points]
             cis = [float(row["ci95"]) for row in points]
-            series_label = label
+            series_label = "TRAIL" if protocol == "trail" and panel in ("a", "b", "c") else label
             curve_excluded = shared_excluded | (excluded if panel == "b" and protocol == "trail_eta0" else set())
             if curve_excluded or (active_relays and panel != "d"):
                 means, cis = [], []

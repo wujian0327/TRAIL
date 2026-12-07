@@ -476,6 +476,27 @@ def grouped_reinvestment(trajectory: list[dict[str, Any]]) -> list[dict[str, Any
     return output
 
 
+def read_reinvestment_changes(path: Path) -> list[dict[str, Any]]:
+    runs: dict[tuple[str, int], dict[int, float]] = defaultdict(dict)
+    with path.open(newline="", encoding="utf-8") as handle:
+        for raw in csv.DictReader(handle):
+            row = canonicalize_artifact(raw)
+            key = (row["protocol"], int(row["seed_value"]))
+            epoch = int(row["epoch"])
+            if epoch in runs[key]:
+                raise ValueError(f"duplicate reinvestment sample for {key}, epoch {epoch}")
+            runs[key][epoch] = finite(row["stake_gini"], "stake_gini")
+    expected = {(protocol, seed) for protocol in EXPECTED_PROTOCOLS for seed in EXPECTED_SEEDS}
+    epochs = set(range(1001))
+    if runs.keys() != expected or any(samples.keys() != epochs for samples in runs.values()):
+        raise ValueError("incomplete stake reinvestment trajectories")
+    return grouped_reinvestment([
+        {"protocol": protocol, "epoch": epoch, "stake_gini": 100 * (gini - samples[0])}
+        for (protocol, _), samples in runs.items()
+        for epoch, gini in samples.items()
+    ])
+
+
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
@@ -504,13 +525,18 @@ def configure_style() -> None:
     )
 
 
-def decorate(axis: Any, *, legend: bool = True) -> None:
+def decorate(axis: Any, *, legend: bool = True, reverse_legend: bool = False) -> None:
     axis.grid(axis="y", color="#E6E6E6", linewidth=0.7, zorder=0)
     axis.spines["left"].set_linewidth(0.9)
     axis.spines["bottom"].set_linewidth(0.9)
     axis.tick_params(width=0.8, length=3)
     if legend:
+        entries = ()
+        if reverse_legend:
+            handles, labels = axis.get_legend_handles_labels()
+            entries = (handles[::-1], labels[::-1])
         axis.legend(
+            *entries,
             frameon=True,
             framealpha=0.9,
             facecolor="white",
@@ -663,8 +689,25 @@ def render_figures(
     )
     fig.subplots_adjust(left=0.14, right=0.97, bottom=0.20, top=0.97)
     outputs.extend(save(fig, "trail_score_proposer_shares", output))
+    outputs.extend(render_stake_gini(reinvestment_groups, output))
+    return outputs
 
+
+def render_stake_gini(
+    reinvestment_groups: list[dict[str, Any]], output: Path, *, change: bool = False,
+) -> tuple[Path, Path]:
     fig, axis = plt.subplots(figsize=(3.45, 2.55))
+    legend_labels = {"pos": "PoS", "trail_eta0": "Fee-only", "trail": "TRAIL"}
+    curve_notes = {
+        "pos": ("More centralized", 7, "bottom"),
+        "trail": ("More decentralized", -7, "top"),
+    }
+    if change:
+        axis.axhline(0, color="#777777", linewidth=0.85, zorder=1.5)
+        extent = max(
+            abs(row[field]) for row in reinvestment_groups for field in ("ci95_low", "ci95_high")
+        ) + 0.25
+        axis.set_ylim(-extent, extent)
     for protocol in EXPECTED_PROTOCOLS:
         style = PROTOCOL_STYLE[protocol]
         points = sorted(
@@ -694,17 +737,28 @@ def render_figures(
             markeredgewidth=0.8,
             linewidth=1.2,
             markersize=3.5,
-            label=style["label"],
+            label=legend_labels[protocol],
             zorder=2,
         )
+        if points and (change or protocol in curve_notes):
+            if change:
+                text = f"{means[-1]:+.2f}".replace("-", "−")
+                y_offset, alignment = (6, "bottom") if protocol == "pos" else (-6, "top")
+            else:
+                text, y_offset, alignment = curve_notes[protocol]
+            axis.annotate(
+                text, (epochs[-1], means[-1]),
+                xytext=(-7, y_offset), textcoords="offset points",
+                ha="right", va=alignment, color=style["color"], fontsize=7.4,
+            )
     axis.set_xlim(0, 1050)
     axis.set_xticks([0, 250, 500, 750, 1000])
     axis.set_xlabel("Epoch")
-    axis.set_ylabel("Stake Gini")
-    decorate(axis)
+    axis.set_ylabel("Stake Gini Change (pp)" if change else "Stake Gini")
+    decorate(axis, reverse_legend=True)
     fig.subplots_adjust(left=0.16, right=0.97, bottom=0.20, top=0.97)
-    outputs.extend(save(fig, "trail_stake_concentration", output))
-    return outputs
+    stem = "trail_stake_concentration_v2" if change else "trail_stake_concentration"
+    return save(fig, stem, output)
 
 
 def report_text(
@@ -795,7 +849,16 @@ def main() -> None:
     parser.add_argument("--reinvestment-root", type=Path, default=REINVESTMENT_ROOT)
     parser.add_argument("--processed-dir", type=Path, default=PROCESSED)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    parser.add_argument("--stake-change-only", action="store_true",
+                        help="Render the change from epoch 0 using the existing per-run trajectory CSV.")
     args = parser.parse_args()
+
+    if args.stake_change_only:
+        groups = read_reinvestment_changes(args.processed_dir / "trail_incentive_fairness_reinvestment_epochs.csv")
+        configure_style()
+        for path in render_stake_gini(groups, args.output_dir, change=True):
+            print(path)
+        return
 
     organic_runs, organic_checks = audit_organic(args.organic_root)
     reinvestment_trajectory, reinvestment_audits, reinvestment_checks = audit_reinvestment(

@@ -7,6 +7,7 @@ from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'experiments'))
 from run_trail_per_path_smoke import audit_live_certificates
+from trail_devnet_runner import execution_transaction_hash
 
 
 class PerPathSmokeAdapterTests(unittest.TestCase):
@@ -33,6 +34,20 @@ class PerPathSmokeAdapterTests(unittest.TestCase):
         evidence['transactions'][0]['aggregate_signature']=evidence['transactions'][1]['aggregate_signature']
         with tempfile.TemporaryDirectory() as tmp,patch('run_trail_per_path_smoke.fetch',return_value=payload),patch('run_trail_per_path_smoke.rpc',return_value=evidence):
             with self.assertRaises(AssertionError):audit_live_certificates(None,summary,Path(tmp),'after')
+
+    def test_indexed_records_match_geth_transaction_positions(self):
+        payload, evidence, summary = self.fixture(True)
+        body = payload['data']['message']['body']
+        for index, (record, tx, raw) in enumerate(zip(
+            body['trail_evidence_records'], evidence['transactions'], body['execution_payload']['transactions'],
+        )):
+            record.pop('tx_hash')
+            record['tx_index'] = str(index)
+            tx['index'] = index
+            tx['tx_hash'] = execution_transaction_hash(raw)
+        with tempfile.TemporaryDirectory() as tmp, patch('run_trail_per_path_smoke.fetch', return_value=payload), patch('run_trail_per_path_smoke.rpc', return_value=evidence):
+            rows = audit_live_certificates(None, summary, Path(tmp), 'after')
+            self.assertEqual(rows[0]['distinct_signatures'], 2)
 
 
 if __name__=='__main__':unittest.main()

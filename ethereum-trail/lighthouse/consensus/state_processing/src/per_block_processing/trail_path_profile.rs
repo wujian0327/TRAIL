@@ -26,10 +26,10 @@ fn measure<const PROFILE: bool, T>(elapsed: &mut u128, action: impl FnOnce() -> 
 // so the optimized verifier can be compared in the same binary on identical inputs.
 fn reference_signature_records<E: EthSpec>(
     record: &TrailInlineEvidenceRecord<E>,
+    tx_hash: Hash256,
     registry: &TrailRelayPublicRegistry,
     chain_id: u64,
 ) -> Option<Vec<TrailSignatureRecord>> {
-    let tx_hash = *record.tx_hash.as_ref();
     let path = record.relay_path.iter().copied().collect::<Vec<_>>();
     let unique: HashSet<_> = path.iter().copied().collect();
     if path.is_empty() || unique.len() != path.len() {
@@ -37,7 +37,7 @@ fn reference_signature_records<E: EthSpec>(
     }
     let addresses = path
         .iter()
-        .map(|id| registry.address_for_validator(*id, None))
+        .map(|&id| registry.address_for_validator(u64::from(id), None))
         .collect::<Vec<_>>();
     if addresses.iter().collect::<HashSet<_>>().len() != addresses.len()
         || addresses
@@ -49,12 +49,12 @@ fn reference_signature_records<E: EthSpec>(
     let origin = addresses.first()?;
     let mut records = vec![TrailSignatureRecord {
         signer: origin.clone(),
-        statement: origin_statement(chain_id, record.epoch, &tx_hash, origin),
+        statement: origin_statement(chain_id, record.epoch, tx_hash.as_ref(), origin),
         signature: [0; 48],
     }];
     for (index, edge) in addresses.windows(2).enumerate() {
         let [from, to] = edge else { return None };
-        let prefix = chain_value(&tx_hash, chain_id, record.epoch, &addresses, index);
+        let prefix = chain_value(tx_hash.as_ref(), chain_id, record.epoch, &addresses, index);
         let statement = edge_statement(&prefix, from, to);
         records.push(TrailSignatureRecord {
             signer: from.clone(),
@@ -72,6 +72,7 @@ fn reference_signature_records<E: EthSpec>(
 
 fn reference_verify<const PROFILE: bool, E: EthSpec>(
     records: &[TrailInlineEvidenceRecord<E>],
+    payload_transactions: &Transactions<E>,
     registry: &TrailRelayPublicRegistry,
     spec: &ChainSpec,
     timings: &mut Timings,
@@ -86,9 +87,15 @@ fn reference_verify<const PROFILE: bool, E: EthSpec>(
     }
     let mut transactions = HashSet::new();
     for record in records {
+        let Some(tx_hash) = TrailInlineEvidenceRecord::<E>::transaction_hash_at(
+            payload_transactions,
+            record.tx_index,
+        ) else {
+            return false;
+        };
         if record.relay_path.is_empty()
             || record.relay_path.len() > spec.trail_config.max_path_evidence_len as usize
-            || !transactions.insert(record.tx_hash)
+            || !transactions.insert(tx_hash)
         {
             return false;
         }
@@ -96,7 +103,7 @@ fn reference_verify<const PROFILE: bool, E: EthSpec>(
             return false;
         };
         let Some(statements) = measure::<PROFILE, _>(&mut timings.message_build_ns, || {
-            reference_signature_records(record, registry, spec.deposit_chain_id)
+            reference_signature_records(record, tx_hash, registry, spec.deposit_chain_id)
         }) else {
             return false;
         };
@@ -145,6 +152,7 @@ fn fixture(
     hops: usize,
 ) -> (
     Vec<TrailInlineEvidenceRecord<MinimalEthSpec>>,
+    Transactions<MinimalEthSpec>,
     TrailRelayPublicRegistry,
     ChainSpec,
 ) {
@@ -175,9 +183,22 @@ fn fixture(
             address
         })
         .collect::<Vec<_>>();
+    let last_index = u8::try_from(hops).expect("profile indices must fit in one byte");
+    let transactions = ssz_types::VariableList::new(
+        (0..paths)
+            .map(|index| ssz_types::VariableList::new(index.to_le_bytes().to_vec()).unwrap())
+            .collect(),
+    )
+    .unwrap();
     let records = (0..paths)
         .map(|index| {
-            let tx_hash = sha256_array(format!("TRAIL local transaction {index}").as_bytes());
+            let tx_index = u32::try_from(index).unwrap();
+            let tx_hash = *TrailInlineEvidenceRecord::<MinimalEthSpec>::transaction_hash_at(
+                &transactions,
+                tx_index,
+            )
+            .unwrap()
+            .as_ref();
             let origin = origin_statement(spec.deposit_chain_id, epoch, &tx_hash, &addresses[0]);
             let mut signatures =
                 vec![secrets[0].sign(&origin, TRAIL_TX_PATH_DOMAIN.as_bytes(), &[])];
@@ -199,20 +220,21 @@ fn fixture(
             .to_signature()
             .to_bytes();
             TrailInlineEvidenceRecord {
-                tx_hash: Hash256::from_slice(&tx_hash),
+                tx_index,
                 epoch,
                 priority_fee_wei: 42_000,
                 irrecoverable_cost_wei: 21_000,
-                relay_path: ssz_types::VariableList::new((0..=hops as u64).collect()).unwrap(),
+                relay_path: ssz_types::VariableList::new((0..=last_index).collect()).unwrap(),
                 aggregate_signature: ssz_types::FixedVector::new(signature.to_vec()).unwrap(),
             }
         })
         .collect();
-    (records, registry, spec)
+    (records, transactions, registry, spec)
 }
 
 fn optimized_profile<E: EthSpec>(
     records: &[TrailInlineEvidenceRecord<E>],
+    payload_transactions: &Transactions<E>,
     registry: &TrailRelayPublicRegistry,
     spec: &ChainSpec,
     timings: &mut Timings,
@@ -227,9 +249,15 @@ fn optimized_profile<E: EthSpec>(
     }
     let mut transactions = HashSet::new();
     for record in records {
+        let Some(tx_hash) = TrailInlineEvidenceRecord::<E>::transaction_hash_at(
+            payload_transactions,
+            record.tx_index,
+        ) else {
+            return false;
+        };
         if record.relay_path.is_empty()
             || record.relay_path.len() > spec.trail_config.max_path_evidence_len as usize
-            || !transactions.insert(record.tx_hash)
+            || !transactions.insert(tx_hash)
         {
             return false;
         }
@@ -247,7 +275,7 @@ fn optimized_profile<E: EthSpec>(
             return false;
         };
         let Some((statements, pubkeys)) = measure::<true, _>(&mut timings.message_build_ns, || {
-            trail_inline_path_messages(record, &keys, spec.deposit_chain_id)
+            trail_inline_path_messages(record, tx_hash, &keys, spec.deposit_chain_id)
         }) else {
             return false;
         };
@@ -270,22 +298,30 @@ fn optimized_profile<E: EthSpec>(
 #[test]
 fn trail_cached_preparation_matches_reference_messages_and_keys() {
     for hops in 0..16 {
-        let (records, registry, spec) = fixture(2, hops);
-        assert!(verify_trail_inline_path_certificates(
-            &records, &registry, &spec
-        ));
+        let (records, transactions, registry, spec) = fixture(2, hops);
+        assert!(
+            verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec)
+                .is_some()
+        );
         assert!(reference_verify::<false, _>(
             &records,
+            &transactions,
             &registry,
             &spec,
             &mut Timings::default()
         ));
         for record in &records {
+            let tx_hash = TrailInlineEvidenceRecord::<MinimalEthSpec>::transaction_hash_at(
+                &transactions,
+                record.tx_index,
+            )
+            .unwrap();
             let reference =
-                reference_signature_records(record, &registry, spec.deposit_chain_id).unwrap();
+                reference_signature_records(record, tx_hash, &registry, spec.deposit_chain_id)
+                    .unwrap();
             let keys = trail_inline_path_keys(record, &registry).unwrap();
             let (statements, pubkeys) =
-                trail_inline_path_messages(record, &keys, spec.deposit_chain_id).unwrap();
+                trail_inline_path_messages(record, tx_hash, &keys, spec.deposit_chain_id).unwrap();
             assert_eq!(
                 statements,
                 reference.iter().map(|r| r.statement).collect::<Vec<_>>()
@@ -312,30 +348,31 @@ fn trail_cache_rejects_malformed_infinite_alias_and_wrong_registry_keys() {
         key[0] = 0xc0;
         key
     }] {
-        let (records, mut registry, spec) = fixture(1, 1);
+        let (records, transactions, mut registry, spec) = fixture(1, 1);
         registry
             .pubkeys_by_address
             .insert(fallback_trail_relay_address(1), bad_key);
-        assert!(!verify_trail_inline_path_certificates(
-            &records, &registry, &spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec)
+                .is_some()
+        );
     }
-    let (records, mut alias, spec) = fixture(1, 1);
+    let (records, transactions, mut alias, spec) = fixture(1, 1);
     alias
         .validator_addresses
         .insert(1, fallback_trail_relay_address(0));
-    assert!(!verify_trail_inline_path_certificates(
-        &records, &alias, &spec
-    ));
-    let (_, mut other, _) = fixture(1, 1);
+    assert!(
+        !verify_trail_inline_path_certificates(&records, &transactions, &alias, &spec).is_some()
+    );
+    let (_, _, mut other, _) = fixture(1, 1);
     let replacement = blst::min_sig::SecretKey::key_gen(&[88; 32], &[]).unwrap();
     other.pubkeys_by_address.insert(
         fallback_trail_relay_address(1),
         replacement.sk_to_pk().to_bytes().to_vec(),
     );
-    assert!(!verify_trail_inline_path_certificates(
-        &records, &other, &spec
-    ));
+    assert!(
+        !verify_trail_inline_path_certificates(&records, &transactions, &other, &spec).is_some()
+    );
     // A curve point may decode successfully while lying outside the prime-order
     // subgroup. Registry caching must validate it before reusing it.
     let bad_subgroup = (1u16..256)
@@ -347,18 +384,18 @@ fn trail_cache_rejects_malformed_infinite_alias_and_wrong_registry_keys() {
             key.validate().err().map(|_| bytes)
         })
         .expect("test should find a decodable non-subgroup G2 point");
-    let (records, mut registry, spec) = fixture(1, 1);
+    let (records, transactions, mut registry, spec) = fixture(1, 1);
     registry
         .pubkeys_by_address
         .insert(fallback_trail_relay_address(1), bad_subgroup);
-    assert!(!verify_trail_inline_path_certificates(
-        &records, &registry, &spec
-    ));
+    assert!(
+        !verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec).is_some()
+    );
 }
 
 #[test]
 fn trail_per_path_checks_reject_cancelling_invalid_signatures() {
-    let (mut records, registry, spec) = fixture(2, 3);
+    let (mut records, transactions, registry, spec) = fixture(2, 3);
     let mut positive_bytes = [0; 32];
     positive_bytes[31] = 1;
     let positive = blst::min_sig::SecretKey::from_bytes(&positive_bytes).unwrap();
@@ -384,15 +421,19 @@ fn trail_per_path_checks_reject_cancelling_invalid_signatures() {
         altered.add_signature(&offset, true).unwrap();
         record.aggregate_signature =
             ssz_types::FixedVector::new(altered.to_signature().to_bytes().to_vec()).unwrap();
-        assert!(!verify_trail_inline_path_certificates(
-            &[record.clone()],
-            &registry,
-            &spec
-        ));
+        assert!(
+            !verify_trail_inline_path_certificates(
+                &[record.clone()],
+                &transactions,
+                &registry,
+                &spec
+            )
+            .is_some()
+        );
     }
-    assert!(!verify_trail_inline_path_certificates(
-        &records, &registry, &spec
-    ));
+    assert!(
+        !verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec).is_some()
+    );
     let signatures = records
         .iter()
         .map(|r| blst::min_sig::Signature::from_bytes(r.aggregate_signature.as_ref()).unwrap())
@@ -404,7 +445,12 @@ fn trail_per_path_checks_reject_cancelling_invalid_signatures() {
     let statements = records
         .iter()
         .flat_map(|record| {
-            reference_signature_records(record, &registry, spec.deposit_chain_id).unwrap()
+            let tx_hash = TrailInlineEvidenceRecord::<MinimalEthSpec>::transaction_hash_at(
+                &transactions,
+                record.tx_index,
+            )
+            .unwrap();
+            reference_signature_records(record, tx_hash, &registry, spec.deposit_chain_id).unwrap()
         })
         .collect::<Vec<_>>();
     // The same two invalid certificates pass a naive cross-path sum. This is
@@ -418,13 +464,13 @@ fn trail_per_path_checks_reject_cancelling_invalid_signatures() {
 
 #[test]
 fn trail_optimized_verifier_matches_reference_on_tampered_certificates() {
-    let (records, registry, spec) = fixture(3, 3);
+    let (records, transactions, registry, spec) = fixture(3, 3);
     for index in 0..records.len() {
         for field in 0..5 {
             let mut mutated = records.clone();
             match field {
                 0 => mutated[index].epoch = mutated[index].epoch.saturating_add(1),
-                1 => mutated[index].tx_hash = Hash256::from_slice(&[77; 32]),
+                1 => mutated[index].tx_index = u32::MAX,
                 2 => {
                     mutated[index].relay_path = ssz_types::VariableList::new(vec![0, 1, 0]).unwrap()
                 }
@@ -437,11 +483,13 @@ fn trail_optimized_verifier_matches_reference_on_tampered_certificates() {
                         ssz_types::VariableList::new(vec![0, 1, 2, 99]).unwrap()
                 }
             }
-            assert!(!verify_trail_inline_path_certificates(
-                &mutated, &registry, &spec
-            ));
+            assert!(
+                !verify_trail_inline_path_certificates(&mutated, &transactions, &registry, &spec)
+                    .is_some()
+            );
             assert!(!reference_verify::<false, _>(
                 &mutated,
+                &transactions,
                 &registry,
                 &spec,
                 &mut Timings::default()
@@ -479,17 +527,19 @@ fn trail_profile_path_verification() {
         ]
     };
     for (paths, hops) in cases {
-        let (records, registry, spec) = fixture(paths, hops);
+        let (records, transactions, registry, spec) = fixture(paths, hops);
         let cold_started = Instant::now();
-        assert!(verify_trail_inline_path_certificates(
-            &records, &registry, &spec
-        ));
+        assert!(
+            verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec)
+                .is_some()
+        );
         let cold_ns = cold_started.elapsed().as_nanos();
         writeln!(csv, "optimized_cold,{paths},{hops},0,{cold_ns},0,0,0,0,0,0").unwrap();
         for _ in 0..4 {
-            assert!(verify_trail_inline_path_certificates(
-                &records, &registry, &spec
-            ));
+            assert!(
+                verify_trail_inline_path_certificates(&records, &transactions, &registry, &spec)
+                    .is_some()
+            );
         }
         for iteration in 0..repeats {
             // Alternate ordering to reduce systematic drift and shared-pool effects.
@@ -500,10 +550,17 @@ fn trail_profile_path_verification() {
             } {
                 let started = Instant::now();
                 let valid = if optimized {
-                    verify_trail_inline_path_certificates(black_box(&records), &registry, &spec)
+                    verify_trail_inline_path_certificates(
+                        black_box(&records),
+                        &transactions,
+                        &registry,
+                        &spec,
+                    )
+                    .is_some()
                 } else {
                     reference_verify::<false, _>(
                         black_box(&records),
+                        &transactions,
                         &registry,
                         &spec,
                         &mut Timings::default(),
@@ -514,9 +571,15 @@ fn trail_profile_path_verification() {
                 let mut times = Timings::default();
                 let started = Instant::now();
                 assert!(if optimized {
-                    optimized_profile(&records, &registry, &spec, &mut times)
+                    optimized_profile(&records, &transactions, &registry, &spec, &mut times)
                 } else {
-                    reference_verify::<true, _>(&records, &registry, &spec, &mut times)
+                    reference_verify::<true, _>(
+                        &records,
+                        &transactions,
+                        &registry,
+                        &spec,
+                        &mut times,
+                    )
                 });
                 let profiled = started.elapsed().as_nanos();
                 let algorithm = if optimized { "optimized" } else { "reference" };

@@ -28,7 +28,7 @@ def extract_metrics(summary):
     lat = dict(sample_count=0, p95_estimate_ms=None, p99_estimate_ms=None)
     if not baseline:
         lat = histogram_quantiles(prometheus["evidence_verify_bucket_deltas"], prometheus["evidence_verify_count"])
-    return dict(
+    row = dict(
         variant=spec["variant"], seed=spec["seed"], target_tx_per_slot=spec["load_tx_per_slot"],
         formal_window_seconds=window["duration_seconds"], target_tx_per_second=spec["load_tx_per_slot"] / spec["seconds_per_slot"],
         submitted_in_window=window["sent_in_window_count"], included_in_window=window["included_in_window_count"],
@@ -57,6 +57,19 @@ def extract_metrics(summary):
         missed_slots=summary["blocks"]["missed_slots"],
         acceptance_passed=formal["acceptance"]["passed"], measurement_quality_passed=formal["measurement_quality"]["passed"],
     )
+    if gini := summary.get("validator_gini"):
+        row["validator_gini_status"] = gini["status"]
+        row["validator_gini_same_endpoint_cohort"] = gini.get("same_endpoint_cohort")
+        by_slot = {sample["slot"]: sample for sample in gini["snapshots"]}
+        for label in ("pre", "post"):
+            snapshot = by_slot.get(gini[f"{label}_slot"])
+            if snapshot:
+                row[f"validator_gini_slot_{label}"] = snapshot["slot"]
+                for name in ("validator_count", "effective_stake_gini", "beacon_balance_gini"):
+                    row[f"{name}_{label}"] = snapshot[name]
+        for metric in ("effective_stake_gini", "beacon_balance_gini"):
+            row[f"{metric}_delta"] = gini.get(f"{metric}_delta")
+    return row
 
 
 def overhead(pos, trail, percentage=False):

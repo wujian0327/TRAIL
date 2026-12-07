@@ -4,7 +4,9 @@
 
 ## 四跳三方案分组柱状图
 
-三个方案均设定 100 个验证者、每笔交易保存一条有效四跳路径。每块 100、1,000 或 4,000 笔交易。TRAIL Original 和 TRAIL Compressed 均保留一份 48 B BLS 签名，另计 4 个 8 B 或 1 B 全局索引。核心大小分别为 **80 B 和 52 B/路径**，压缩节省 **35%**。纵轴 Block Size Expansion 表示每块核心路径证据的绝对增量，以 `bytes / 1000` 得到 KB。原始交易、Epoch、Chain ID 和通用编码字段在统计范围外。 [分组柱状图 PDF](../figures/trail_evidence/onchain_path_evidence_storage.pdf) · [PNG](../figures/trail_evidence/onchain_path_evidence_storage.png) · [字段与原始字节数 CSV](../results/processed/onchain_path_storage_grouped/core_path_evidence_storage.csv)
+三个方案均设定 100 个验证者、每笔交易保存一条有效四跳路径。每块 100、1,000 或 4,000 笔交易。TRAIL 与 TRAIL Uncompressed 每条路径均保存一份 48 B BLS 聚合签名。TRAIL Uncompressed 直接保存 4 个 8 B 全局索引，共 **80 B/路径**。TRAIL 保存 4 个 1 B 局部索引，共 **52 B/路径**，并在每块加一张共享 Validator Table。表覆盖全部 100 个验证者，每项保存一个 8 B 全局索引，总计 **800 B/块**。`roster_high` 合成夹具提供路径索引宽度的编码对照，在其路径中有 64 个不同索引。 [字典编码与夹具](block_validator_compression.md)
+
+图中 TRAIL 的核心路径证据为 `52z + 800` B，TRAIL Uncompressed 为 `80z` B。TRAIL 两个系列在 CSV 中标为 `protocol_encoding_model`。纵轴 Block Size Expansion 表示每块核心路径证据的绝对增量，以 `bytes / 1000` 得到 KB。原始交易、Epoch、Chain ID、表长度和其他通用编码字段在统计范围外。 [分组柱状图 PDF](../figures/trail_overhead/onchain_path_evidence_storage.pdf) · [PNG](../figures/trail_overhead/onchain_path_evidence_storage.png) · [字段与原始字节数 CSV](../results/processed/onchain_path_storage_grouped/core_path_evidence_storage.csv)
 
 Ersoy §VI Algorithm 2 由客户端签署 `Signed(T, IN_cT)`，并由中间节点依次附加各自的公钥。Storage efficiency 段明确将存储成本归于传播节点公钥和一份客户端签名。四跳估算取三个 33 B 压缩 SEC1 secp256k1 公钥和一份 64 B 紧凑 ECDSA 路径签名，共 **163 B**。签名长度和公钥编码属于模型假设。普通交易授权若仅覆盖 `T`，就无法验证包含 `IN_cT` 的消息，所以计一份路径绑定签名，原有交易授权不计入。宿主接受单份路径签名兼作原授权时，才有抵扣原授权字节的条件。 [Ersoy §VI，Algorithm 2 和 Storage efficiency](https://arxiv.org/pdf/1712.07564#page=9)
 

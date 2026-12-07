@@ -21,6 +21,8 @@ from scipy.stats import t
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUTPUT = ROOT / "figures/trail_coalition_favoritism"
+COMPACT_OUTPUT = ROOT / "figures/trail_securityV2"
 
 
 def read_csv(path):
@@ -35,7 +37,7 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def percentage_points(directory, points):
+def percentage_points(directory, points, *, export=True):
     """Normalize each validated pair by its own positive honest net income."""
     arms = defaultdict(dict)
     for row in read_csv(directory / "runs.csv"):
@@ -80,20 +82,24 @@ def percentage_points(directory, points):
                              paired_seeds=n, mean_pct=mean, ci95_halfwidth_pct=half,
                              ci95_low_pct=mean-half if half is not None else None,
                              ci95_high_pct=mean+half if half is not None else None))
-    write_csv(directory / "paired_percent.csv", normalized)
-    write_csv(directory / "points_percent.csv", exported)
+    if export:
+        write_csv(directory / "paired_percent.csv", normalized)
+        write_csv(directory / "points_percent.csv", exported)
     return plotted
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=ROOT / "results/processed/trail_coalition_favoritism_main_v2/points.csv")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "figures/trail_coalition_favoritism")
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--metric", choices=("percent", "token"), default="percent",
                         help="Percent is the mean of per-pair changes relative to honest net income")
     parser.add_argument("--allow-partial", action="store_true", help="Explicitly label an interim snapshot")
+    parser.add_argument("--compact", action="store_true", help="Use the shorter layout for the complete figure")
     parser.add_argument("--output-name", default="trail_coalition_favoritism")
     args = parser.parse_args()
+    compact = args.compact and not args.allow_partial
+    output_dir = args.output_dir or (COMPACT_OUTPUT if compact else DEFAULT_OUTPUT)
     if Path(args.output_name).name != args.output_name:
         raise SystemExit("output-name must be a filename stem")
     rows = read_csv(args.input)
@@ -111,23 +117,41 @@ def main():
         if n and (int(row["eligible"]) <= 0 or int(row["effective"]) <= 0):
             raise SystemExit("genuine effective path-selection opportunities are required")
     if args.metric == "percent":
-        rows = percentage_points(args.input.parent, rows)
+        rows = percentage_points(args.input.parent, rows, export=not compact)
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9.5,
                          "xtick.labelsize": 7.5, "ytick.labelsize": 7.5,
                          "legend.fontsize": 7, "pdf.fonttype": 42, "ps.fonttype": 42})
-    fig, ax = plt.subplots(figsize=(4.2, 3.4) if args.allow_partial else (3.6, 2.7))
-    for placement, label, color, marker in [("random", "Random", "#0072B2", "o"),
-                                            ("high-betweenness", "High-betweenness", "#D55E00", "s")]:
+    size = (3.45, 1.85) if compact else (4.2, 3.4) if args.allow_partial else (3.6, 2.7)
+    fig, ax = plt.subplots(figsize=size)
+    for placement, label, color, marker, offset in [
+        ("random", "Random", "#0072B2", "o", -0.55),
+        ("high-betweenness", "High-betweenness", "#D55E00", "s", 0.55),
+    ]:
         group = sorted((r for r in rows if r["placement"] == placement), key=lambda r: float(r["target_stake"]))
-        ax.errorbar([100 * float(r["target_stake"]) for r in group],
+        ax.errorbar([100 * float(r["target_stake"]) + (offset if compact else 0) for r in group],
                     [float(r["mean"]) if r["n"] else math.nan for r in group],
                     yerr=[float(r["ci95"]) if r["n"] >= 2 else math.nan for r in group], color=color, marker=marker,
                     markerfacecolor="white", markersize=4, linewidth=1, capsize=2.5, label=label)
-    ax.axhline(0, color="#666666", linewidth=0.7, linestyle="--")
-    ax.set_xlabel("Coalition Staking Share (%)")
+    ax.axhline(0, color="#555555" if compact else "#666666",
+               linewidth=1.0 if compact else 0.7, linestyle="--")
+    if compact:
+        zero_note = "Equal net income"
+        if all(abs(float(row["mean"])) < float(row["ci95"]) for row in rows):
+            zero_note += "\nAll 95% CIs cross zero"
+        ax.annotate(zero_note, (0.72, 0), xycoords=ax.get_yaxis_transform(),
+                    xytext=(0, -4), textcoords="offset points", ha="center", va="top",
+                    color="#555555", fontsize=6.2)
+    ax.set_xlabel("Coalition Staking Share (%)", fontsize=8.4 if compact else None)
     if args.metric == "percent":
-        ax.set_ylabel("Relative Net Income Change (%)")
-        ax.yaxis.set_major_formatter(PercentFormatter(xmax=100, decimals=0))
+        if compact:
+            ax.set_ylabel("Net Income Change (%)", fontsize=8.5)
+            extent = max(abs(float(row["mean"])) + float(row["ci95"]) for row in rows)
+            limit = 10 * math.ceil(max(20, extent) / 10)
+            ax.set_ylim(-limit, limit)
+            ax.set_yticks([-limit, -limit / 2, 0, limit / 2, limit])
+        else:
+            ax.set_ylabel("Relative Net Income Change (%)")
+            ax.yaxis.set_major_formatter(PercentFormatter(xmax=100, decimals=0))
     else:
         ax.set_ylabel("Incremental coalition net income (token)")
     ax.set_xticks([10, 20, 30])
@@ -135,7 +159,14 @@ def main():
     ax.spines[["top", "right"]].set_visible(False)
     ax.grid(axis="y", color="#e5e5e5", linewidth=0.6)
     ax.set_axisbelow(True)
-    ax.legend(frameon=True, edgecolor="#bbbbbb")
+    if compact:
+        ax.tick_params(axis="x", labelsize=6.9)
+        fig.legend(*ax.get_legend_handles_labels(), ncol=2, loc="upper center",
+                   bbox_to_anchor=(0.55, 0.98), fontsize=6.1,
+                   facecolor="white", edgecolor="#D0D0D0", borderpad=0.35,
+                   handlelength=1.15, handletextpad=0.35, columnspacing=0.75)
+    else:
+        ax.legend(frameon=True, edgecolor="#bbbbbb")
     if args.allow_partial:
         metadata = json.loads((args.input.parent / "snapshot_metadata.json").read_text())
         time = datetime.fromisoformat(metadata["snapshot_at"])
@@ -146,12 +177,17 @@ def main():
             footer.append(label + ": " + ", ".join(f"{r['n']}/20" if r["n"] else "pending" for r in group))
         fig.text(0.16, 0.025, "\n".join(footer), fontsize=7, va="bottom")
         fig.tight_layout(rect=(0, 0.20, 1, 1))
+    elif compact:
+        fig.subplots_adjust(left=0.16, right=0.98, bottom=0.24, top=0.846)
     else:
         fig.tight_layout()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
     for suffix in ["pdf", "png"]:
-        fig.savefig(args.output_dir / f"{args.output_name}.{suffix}", dpi=300, bbox_inches="tight")
+        fig.savefig(output_dir / f"{args.output_name}.{suffix}", dpi=300,
+                    bbox_inches=None if compact else "tight")
     plt.close(fig)
+    if compact:
+        return
     provenance = dict(metric=args.metric, source=str(args.input.resolve()),
         x_label=ax.get_xlabel(), y_label=ax.get_ylabel(),
         reference_line=dict(y=0, linestyle="--"),

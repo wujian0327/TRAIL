@@ -16,7 +16,7 @@ import urllib.request
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'experiments'))
 import run_frozen_devnet_experiments as devnet
-from trail_devnet_runner import decoded_bytes
+from trail_devnet_runner import decoded_bytes, evidence_transaction_hash, execution_transaction_hash
 from run_frozen_devnet_smoke import collect_build_provenance,command_env
 
 
@@ -47,10 +47,13 @@ def audit_live_certificates(spec,summary,directory,phase):
         proposer=int(message['proposer_index'])
         evidence=rpc(endpoints[proposer],'trail_getBlockEvidence',[execution['block_hash']])
         transactions={tx['tx_hash'].lower():tx for tx in evidence.get('transactions',[])}
-        hashes={record['tx_hash'].lower() for record in onchain}
+        payload_hashes=[execution_transaction_hash(tx) for tx in execution['transactions']]
+        hashes={evidence_transaction_hash(record,payload_hashes) for record in onchain}
         assert len(hashes)==len(onchain),'duplicate on-chain transaction evidence'
         for record in onchain:
-            tx=transactions[record['tx_hash'].lower()]
+            tx=transactions[evidence_transaction_hash(record,payload_hashes)]
+            if record.get('tx_index') is not None:
+                assert int(record['tx_index'])==int(tx['index'])
             signature=tx.get('aggregate_signature') if phase=='after' else evidence.get('aggregate_signature')
             assert signature and decoded_bytes(record['aggregate_signature'],48)==decoded_bytes(signature,48)
         if phase=='after':

@@ -159,12 +159,14 @@ Use a new run revision for a genuinely new execution; preserve old outputs.
 Processed outputs go to `results/processed/trail_coalition_favoritism_{pilot,main}_v2`;
 the new figure goes to `figures/trail_coalition_favoritism`.
 
-The final security figure uses `Coalition Staking Share (%)` and
-`Relative Net Income Change (%)` as its axis labels, with a dashed horizontal
-reference at zero. Generate the PNG and PDF in the selected V2 directory with:
+The compact security figure uses `Coalition Staking Share (%)` and
+`Net Income Change (%)` as its axis labels. The horizontal ticks show the target
+staking shares. The marker pairs are offset within
+each target-stake group to keep their intervals visible. The dashed reference
+marks equal net income. Generate the PNG and PDF in the V2 directory with:
 
 ```bash
-python analysis/plot_trail_coalition_favoritism.py --output-dir figures/trail_securityV2
+python analysis/plot_trail_coalition_favoritism.py --compact
 ```
 
 The integration test uses ordinary node messages through two real relays to

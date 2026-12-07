@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/trail"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -40,6 +41,13 @@ const (
 	// maxQueuedTxAnns is the maximum number of transaction announcements to queue up
 	// before dropping older announcements.
 	maxQueuedTxAnns = 4096
+)
+
+var (
+	trailWireSentBytes = metrics.NewRegisteredMeter("trail/tx/metadata/wire/sent/bytes", nil)
+	trailWireSentCount = metrics.NewRegisteredMeter("trail/tx/metadata/wire/sent/count", nil)
+	trailWireRecvBytes = metrics.NewRegisteredMeter("trail/tx/metadata/wire/received/bytes", nil)
+	trailWireRecvCount = metrics.NewRegisteredMeter("trail/tx/metadata/wire/received/count", nil)
 )
 
 // Peer is a collection of relevant information we have about a `eth` peer.
@@ -163,12 +171,17 @@ func (p *Peer) AsyncSendTransactions(hashes []common.Hash) {
 func (p *Peer) sendPooledTransactionHashes(hashes []common.Hash, types []byte, sizes []uint32) error {
 	// Mark all the transactions as known, but ensure we don't overflow our limits
 	p.knownTxs.Add(hashes...)
-	return p2p.Send(p.rw, NewPooledTransactionHashesMsg, NewPooledTransactionHashesPacket{
-		Types:     types,
-		Sizes:     sizes,
-		Hashes:    hashes,
-		Trail: metadataBatch(hashes, p.ID(), p.RemoteAddr().String()),
+	batch := metadataBatch(hashes, p.ID(), p.RemoteAddr().String())
+	err := p2p.Send(p.rw, NewPooledTransactionHashesMsg, NewPooledTransactionHashesPacket{
+		Types:  types,
+		Sizes:  sizes,
+		Hashes: hashes,
+		Trail:  batch,
 	})
+	if err == nil {
+		recordWireMetadataSize(batch, trailWireSentBytes, trailWireSentCount)
+	}
+	return err
 }
 
 // AsyncSendPooledTransactionHashes queues a list of transactions hashes to eventually
@@ -190,11 +203,16 @@ func (p *Peer) ReplyPooledTransactionsRLP(id uint64, hashes []common.Hash, txs [
 	p.knownTxs.Add(hashes...)
 
 	// Not packed into PooledTransactionsResponse to avoid RLP decoding
-	return p2p.Send(p.rw, PooledTransactionsMsg, &PooledTransactionsRLPPacket{
+	batch := metadataBatch(hashes, p.ID(), p.RemoteAddr().String())
+	err := p2p.Send(p.rw, PooledTransactionsMsg, &PooledTransactionsRLPPacket{
 		RequestId:                     id,
 		PooledTransactionsRLPResponse: txs,
-		Trail:                     metadataBatch(hashes, p.ID(), p.RemoteAddr().String()),
+		Trail:                         batch,
 	})
+	if err == nil {
+		recordWireMetadataSize(batch, trailWireSentBytes, trailWireSentCount)
+	}
+	return err
 }
 
 func metadataBatch(hashes []common.Hash, peerID string, remoteAddr string) []TrailTxMetadata {
@@ -202,7 +220,7 @@ func metadataBatch(hashes []common.Hash, peerID string, remoteAddr string) []Tra
 	if !store.Enabled() {
 		return nil
 	}
-	raw := store.MetadataBatchForPeerAddress(hashes, peerID, remoteAddr)
+	raw := store.WireMetadataBatch(hashes, peerID, remoteAddr)
 	if len(raw) == 0 {
 		return nil
 	}
@@ -211,6 +229,21 @@ func metadataBatch(hashes []common.Hash, peerID string, remoteAddr string) []Tra
 		batch[i] = TrailTxMetadata(raw[i])
 	}
 	return batch
+}
+
+// Count sidecar payloads before RLP framing and RLPx compression.
+func recordWireMetadataSize(batch []TrailTxMetadata, size, count *metrics.Meter) {
+	var bytes, sidecars int64
+	for _, item := range batch {
+		if len(item) != 0 {
+			bytes += int64(len(item))
+			sidecars++
+		}
+	}
+	if sidecars != 0 {
+		size.Mark(bytes)
+		count.Mark(sidecars)
+	}
 }
 
 // ReplyBlockHeadersRLP is the response to GetBlockHeaders.

@@ -5872,8 +5872,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 .unwrap_or_else(Hash256::zero);
         let trail_root_ms = trail_root_started.elapsed().as_millis();
         let trail_records_started = Instant::now();
+        let trail_payload_transactions = block_contents
+            .as_ref()
+            .and_then(|contents| contents.payload().transactions());
         let trail_evidence_records = trail_tx_evidence_records_from_json::<T::EthSpec>(
             trail_block_evidence,
+            trail_payload_transactions,
             &self.spec,
         );
         let trail_records_ms = trail_records_started.elapsed().as_millis();

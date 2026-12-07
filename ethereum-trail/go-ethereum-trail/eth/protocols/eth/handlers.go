@@ -561,6 +561,7 @@ func recordInboundMetadata(hashes []common.Hash, batch []TrailTxMetadata) {
 	if len(batch) == 0 {
 		return
 	}
+	recordWireMetadataSize(batch, trailWireRecvBytes, trailWireRecvCount)
 	raw := make([]trail.TxMetadata, len(batch))
 	for i := range batch {
 		raw[i] = trail.TxMetadata(batch[i])

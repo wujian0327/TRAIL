@@ -56,6 +56,8 @@ var (
 	txMetadataVerifiedFail   = metrics.NewRegisteredMeter("trail/tx/metadata/verified/sender/fail", nil)
 	txMetadataInvalidMeter   = metrics.NewRegisteredMeter("trail/tx/metadata/invalid", nil)
 	txMetadataBytesMeter     = metrics.NewRegisteredMeter("trail/tx/metadata/bytes", nil)
+	txMetadataCacheBytes     = metrics.NewRegisteredGauge("trail/tx/metadata/cache/payload/bytes", nil)
+	txMetadataCacheEntries   = metrics.NewRegisteredGauge("trail/tx/metadata/cache/entries", nil)
 	txPathLengthGauge        = metrics.NewRegisteredGauge("trail/tx/path/length", nil)
 	blockEvidenceMeter       = metrics.NewRegisteredMeter("trail/block/evidence/recorded", nil)
 	blockEvidenceTxGauge     = metrics.NewRegisteredGauge("trail/block/evidence/txs", nil)
@@ -101,12 +103,15 @@ type Store struct {
 	chainID               uint64
 	epoch                 atomic.Uint64
 	dynamicEpoch          bool
+	compactMetadata       bool
+	compressMetadata      bool
 	secondsPerSlot        uint64
 	slotsPerEpoch         uint64
 	maxBytes              int
 	secret                *blst.SecretKey
 	publicKey             []byte
-	metadata              map[common.Hash]TxMetadata
+	metadata              map[common.Hash]cachedTxMetadata
+	metadataCacheBytes    int64
 	relayPubkeys          map[uint64][]byte
 	relayPubkeysByAddress map[string][]byte
 	validatorAddresses    map[uint64]string
@@ -159,6 +164,7 @@ type BlockTransactionEvidence struct {
 	FeeRecipient            string          `json:"fee_recipient,omitempty"`
 	EscrowRecipient         string          `json:"escrow_recipient,omitempty"`
 	Metadata                json.RawMessage `json:"metadata"`
+	cachedMetadata          cachedTxMetadata
 }
 
 type SettlementPayload struct {
@@ -254,10 +260,12 @@ func NewStoreFromEnv() *Store {
 	store := &Store{
 		chainID:               getenvUint64("TRAIL_CHAIN_ID", DefaultChainID),
 		dynamicEpoch:          getenvBool("TRAIL_DYNAMIC_RELAY_EPOCH", false),
+		compactMetadata:       getenvBool("TRAIL_COMPACT_TX_METADATA", false),
+		compressMetadata:      getenvBool("TRAIL_COMPRESS_TX_METADATA_CACHE", false),
 		secondsPerSlot:        getenvUint64("TRAIL_SECONDS_PER_SLOT", DefaultSecondsPerSlot),
 		slotsPerEpoch:         getenvUint64("TRAIL_SLOTS_PER_EPOCH", DefaultSlotsPerEpoch),
 		maxBytes:              int(getenvUint64("TRAIL_TX_METADATA_MAX_BYTES", DefaultMaxBytes)),
-		metadata:              make(map[common.Hash]TxMetadata),
+		metadata:              make(map[common.Hash]cachedTxMetadata),
 		relayPubkeys:          make(map[uint64][]byte),
 		relayPubkeysByAddress: make(map[string][]byte),
 		validatorAddresses:    make(map[uint64]string),
@@ -360,7 +368,7 @@ func (s *Store) EnsureLocalHash(hash common.Hash) {
 	}
 	s.lock.Lock()
 	if _, ok := s.metadata[hash]; !ok {
-		s.metadata[hash] = meta
+		s.cacheMetadataLocked(hash, meta)
 		txMetadataCreatedMeter.Mark(1)
 		txMetadataBytesMeter.Mark(int64(len(meta)))
 	}
@@ -448,7 +456,7 @@ func (s *Store) InjectPathEvidence(hash common.Hash, validators []uint64) (TxMet
 	}
 
 	s.lock.Lock()
-	s.metadata[hash] = encoded
+	s.cacheMetadataLocked(hash, bytes.Clone(encoded))
 	s.lock.Unlock()
 	txMetadataBytesMeter.Mark(int64(len(encoded)))
 	txPathLengthGauge.Update(int64(len(meta.Paths)))
@@ -464,6 +472,16 @@ func (s *Store) MetadataBatchForPeer(hashes []common.Hash, peerID string) []TxMe
 }
 
 func (s *Store) MetadataBatchForPeerAddress(hashes []common.Hash, peerID string, remoteAddr string) []TxMetadata {
+	return s.metadataBatchForPeerAddress(hashes, peerID, remoteAddr, false)
+}
+
+// WireMetadataBatch returns sidecars for the ETH protocol. Peers in a devnet
+// enabling compact output must run a client that can decode the compact format.
+func (s *Store) WireMetadataBatch(hashes []common.Hash, peerID, remoteAddr string) []TxMetadata {
+	return s.metadataBatchForPeerAddress(hashes, peerID, remoteAddr, s.compactMetadata)
+}
+
+func (s *Store) metadataBatchForPeerAddress(hashes []common.Hash, peerID, remoteAddr string, compact bool) []TxMetadata {
 	if !s.Enabled() {
 		return nil
 	}
@@ -472,7 +490,11 @@ func (s *Store) MetadataBatchForPeerAddress(hashes []common.Hash, peerID string,
 	s.lock.RLock()
 	for i, hash := range hashes {
 		if meta := s.metadata[hash]; len(meta) > 0 {
-			out := append(TxMetadata(nil), meta...)
+			out := meta.copyJSON()
+			if out == nil {
+				txMetadataInvalidMeter.Mark(1)
+				continue
+			}
 			if hasPeer {
 				withEdge, err := s.withOutgoingEdge(out, remoteRelay)
 				if err != nil {
@@ -482,6 +504,11 @@ func (s *Store) MetadataBatchForPeerAddress(hashes []common.Hash, peerID string,
 				}
 			} else if peerID != "" {
 				txMetadataInvalidMeter.Mark(1)
+			}
+			if compact {
+				if encoded := s.encodeCompactMetadata(hash, out); encoded != nil {
+					out = encoded
+				}
 			}
 			batch[i] = out
 			txMetadataForwardMeter.Mark(1)
@@ -518,7 +545,7 @@ func (s *Store) RecordInbound(hashes []common.Hash, batch []TxMetadata) {
 		if _, ok := s.metadata[hash]; ok {
 			continue
 		}
-		s.metadata[hash] = completed
+		s.cacheMetadataLocked(hash, completed)
 		txMetadataReceivedMeter.Mark(1)
 		txMetadataBytesMeter.Mark(int64(len(completed)))
 	}
@@ -560,6 +587,7 @@ func (s *Store) buildBlockEvidenceLocked(blockHash common.Hash, blockNumber uint
 		SignatureScheme:    "per_path_v1",
 		Transactions:       []BlockTransactionEvidence{},
 	}
+	var blockRecords []blockSignatureRecord
 	for i, tx := range txs {
 		if tx == nil {
 			continue
@@ -570,7 +598,7 @@ func (s *Store) buildBlockEvidenceLocked(blockHash common.Hash, blockNumber uint
 			evidence.UncertifiedTransactions = append(evidence.UncertifiedTransactions, UncertifiedTransaction{i, hash.Hex(), "missing_propagation_metadata"})
 			continue
 		}
-		signature, count, err := s.pathAggregateSignature(hash, meta)
+		signature, pathRecords, err := s.pathAggregateSignature(hash, meta.json())
 		if err != nil {
 			evidence.UncertifiedTransactions = append(evidence.UncertifiedTransactions, UncertifiedTransaction{i, hash.Hex(), "invalid_path_certificate: " + err.Error()})
 			txMetadataInvalidMeter.Mark(1)
@@ -578,62 +606,63 @@ func (s *Store) buildBlockEvidenceLocked(blockHash common.Hash, blockNumber uint
 		}
 		txEvidence := BlockTransactionEvidence{
 			AggregateSignature:      signature,
-			AggregateSignatureCount: count,
+			AggregateSignatureCount: len(pathRecords),
 			Index:                   i,
 			TxHash:                  hash.Hex(),
-			Metadata:                append(json.RawMessage(nil), meta...),
+			cachedMetadata:          meta,
 		}
 		s.attachFeeEvidence(&txEvidence, tx, receiptAt(receipts, i), baseFee, feeRecipient)
+		blockRecords = append(blockRecords, pathRecords...)
 		evidence.Transactions = append(evidence.Transactions, txEvidence)
 	}
 	evidence.EvidenceCount = len(evidence.Transactions)
-	evidence.EvidenceRoot = s.blockEvidenceCommitment(blockHash, blockNumber, evidence.Transactions)
+	evidence.EvidenceRoot = "0x" + hex.EncodeToString(blockEvidenceRoot(blockHash, blockNumber, blockRecords, evidence.Transactions))
 	return evidence
 }
 
 // pathAggregateSignature retains the existing origin and sender/receiver domains,
 // but never combines signatures belonging to different transactions.
-func (s *Store) pathAggregateSignature(hash common.Hash, raw TxMetadata) (string, int, error) {
+func (s *Store) pathAggregateSignature(hash common.Hash, raw TxMetadata) (string, []blockSignatureRecord, error) {
 	var meta propagationMetadata
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
 	meta.normalizeAddresses(s)
 	if meta.Domain != Domain || meta.ChainID != s.chainID || meta.TxHash != hash.Hex() {
-		return "", 0, fmt.Errorf("transaction or signature domain mismatch")
+		return "", nil, fmt.Errorf("transaction or signature domain mismatch")
 	}
 	if meta.hasRepeatedValidators() {
-		return "", 0, fmt.Errorf("repeated or disconnected relay identity")
+		return "", nil, fmt.Errorf("repeated or disconnected relay identity")
 	}
 	nodes := meta.addressSequence()
 	seen := make(map[uint64]bool)
 	for i, index := range meta.indexSequence() {
 		if seen[index] || s.addressForValidator(index) != nodes[i] {
-			return "", 0, fmt.Errorf("unregistered or repeated validator identity")
+			return "", nil, fmt.Errorf("unregistered or repeated validator identity")
 		}
 		seen[index] = true
 	}
 	for i, edge := range meta.Paths {
 		expected := chainValue(hash, meta.ChainID, meta.Epoch, nodes, i)
 		if edge.Prefix != "0x"+hex.EncodeToString(expected) {
-			return "", 0, fmt.Errorf("invalid path prefix")
+			return "", nil, fmt.Errorf("invalid path prefix")
 		}
 	}
 	records := meta.signatureRecords()
 	if len(records) != 1+2*len(meta.Paths) {
-		return "", 0, fmt.Errorf("incomplete signed path")
+		return "", nil, fmt.Errorf("incomplete signed path")
 	}
 	signatures := make([]*blst.P1Affine, 0, len(records))
 	pubkeys := make([]*blst.P2Affine, 0, len(records))
 	messages := make([]blst.Message, 0, len(records))
 	for _, record := range records {
 		if len(record.signature) != 48 {
-			return "", 0, fmt.Errorf("invalid signature length")
+			return "", nil, fmt.Errorf("invalid signature length")
 		}
 		signature := new(blst.P1Affine).Uncompress(record.signature)
 		pubkey := new(blst.P2Affine).Uncompress(s.pubkey(record.signer))
 		if signature == nil || pubkey == nil {
-			return "", 0, fmt.Errorf("invalid signature or unregistered key")
+			return "", nil, fmt.Errorf("invalid signature or unregistered key")
 		}
 		signatures = append(signatures, signature)
 		pubkeys = append(pubkeys, pubkey)
@@ -641,26 +670,13 @@ func (s *Store) pathAggregateSignature(hash common.Hash, raw TxMetadata) (string
 	}
 	aggregate := new(blst.P1Aggregate)
 	if !aggregate.Aggregate(signatures, true) {
-		return "", 0, fmt.Errorf("signature aggregation failed")
+		return "", nil, fmt.Errorf("signature aggregation failed")
 	}
 	signature := aggregate.ToAffine()
 	if !signature.AggregateVerify(true, pubkeys, true, messages, []byte(Domain)) {
-		return "", 0, fmt.Errorf("path signature verification failed")
+		return "", nil, fmt.Errorf("path signature verification failed")
 	}
-	return "0x" + hex.EncodeToString(signature.Compress()), len(records), nil
-}
-
-func (s *Store) blockEvidenceCommitment(blockHash common.Hash, blockNumber uint64, txs []BlockTransactionEvidence) string {
-	records := make([]blockSignatureRecord, 0)
-	for _, tx := range txs {
-		var meta propagationMetadata
-		if err := json.Unmarshal(tx.Metadata, &meta); err != nil {
-			continue
-		}
-		meta.normalizeAddresses(s)
-		records = append(records, meta.signatureRecords()...)
-	}
-	return "0x" + hex.EncodeToString(blockEvidenceRoot(blockHash, blockNumber, records, txs))
+	return "0x" + hex.EncodeToString(signature.Compress()), records, nil
 }
 
 func receiptAt(receipts types.Receipts, index int) *types.Receipt {
@@ -1136,7 +1152,7 @@ func (s *Store) withOutgoingEdge(raw TxMetadata, remote relayIdentity) (TxMetada
 
 func (s *Store) completeInbound(hash common.Hash, raw TxMetadata) (TxMetadata, error) {
 	var meta propagationMetadata
-	if err := json.Unmarshal(raw, &meta); err != nil {
+	if err := s.decodeWireMetadata(hash, raw, &meta); err != nil {
 		return nil, err
 	}
 	meta.normalizeAddresses(s)
@@ -1646,12 +1662,16 @@ func chainValue(txHash common.Hash, chainID, epoch uint64, nodes []string, nodeI
 		capped = len(nodes) - 1
 	}
 	for _, node := range nodes[1 : capped+1] {
-		hopDigest := sha256.New()
-		hopDigest.Write(chain)
-		hopDigest.Write(hashIdentity(node))
-		chain = hopDigest.Sum(nil)
+		chain = advancePathPrefix(chain, node)
 	}
 	return chain
+}
+
+func advancePathPrefix(prefix []byte, address string) []byte {
+	digest := sha256.New()
+	digest.Write(prefix)
+	digest.Write(hashIdentity(address))
+	return digest.Sum(nil)
 }
 
 func edgeStatement(prefix []byte, from, to string) []byte {
@@ -1860,7 +1880,8 @@ func cloneBlockEvidence(evidence *BlockEvidence) *BlockEvidence {
 	clone.Transactions = make([]BlockTransactionEvidence, len(evidence.Transactions))
 	for i, tx := range evidence.Transactions {
 		clone.Transactions[i] = tx
-		clone.Transactions[i].Metadata = append(json.RawMessage(nil), tx.Metadata...)
+		clone.Transactions[i].Metadata = json.RawMessage(tx.cachedMetadata.copyJSON())
+		clone.Transactions[i].cachedMetadata = nil
 	}
 	return &clone
 }

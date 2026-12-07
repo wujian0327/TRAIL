@@ -808,7 +808,7 @@ func testStore(validator uint64, secret *blst.SecretKey) *Store {
 		maxBytes:              DefaultMaxBytes,
 		secret:                secret,
 		publicKey:             new(blst.P2Affine).From(secret).Compress(),
-		metadata:              make(map[common.Hash]TxMetadata),
+		metadata:              make(map[common.Hash]cachedTxMetadata),
 		relayPubkeys:          make(map[uint64][]byte),
 		relayPubkeysByAddress: make(map[string][]byte),
 		validatorAddresses:    make(map[uint64]string),
@@ -913,7 +913,7 @@ func TestBlockEvidenceUsesIndependentPathCertificates(t *testing.T) {
 			}
 		})
 	}
-	receiver.metadata[first.Hash()] = TxMetadata(`{}`)
+	receiver.cacheMetadataLocked(first.Hash(), TxMetadata(`{}`))
 	omitted := receiver.BuildBlockEvidence(common.HexToHash("0xbeef"), 11, types.Transactions{first, second}, nil, nil, common.Address{})
 	if len(omitted.Transactions) != 1 || len(omitted.UncertifiedTransactions) != 1 || omitted.UncertifiedTransactions[0].TxHash != first.Hash().Hex() {
 		t.Fatal("invalid certificate omission is not explicit")

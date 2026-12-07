@@ -7,7 +7,7 @@ use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
 use bls::Keypair;
 use fixed_bytes::FixedBytesExtended;
 use milhouse::Vector;
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use ssz_types::{FixedVector, VariableList};
 use swap_or_not_shuffle::compute_shuffled_index;
 use types::test_utils::generate_deterministic_keypairs;
@@ -187,17 +187,30 @@ fn trail_inline_evidence_record_changes_body_root() {
         .body_mut()
         .trail_evidence_records_mut()
         .push(TrailInlineEvidenceRecord {
-            tx_hash: Hash256::repeat_byte(0x11),
+            tx_index: 7,
             epoch: 3,
             priority_fee_wei: 123_456,
             irrecoverable_cost_wei: 654_321,
-            relay_path: VariableList::new(vec![0, 1, 2]).expect("valid relay path"),
+            relay_path: VariableList::new(vec![0, 1, 2, 3, 255]).expect("valid relay path"),
             aggregate_signature: FixedVector::new(vec![0x55; 48]).expect("valid signature bytes"),
         })
         .expect("record fits bounded list");
 
-    assert_eq!(block.body().trail_evidence_records().len(), 1);
+    let records = block.body().trail_evidence_records();
+    assert_eq!(records.len(), 1);
     assert_ne!(zero_body_root, block.body_root());
+
+    let bytes = records.as_ssz_bytes();
+    assert_eq!(bytes.len(), 89); // 4-byte list offset, 80 fixed bytes, 5 indices.
+    assert_eq!(&bytes[4..8], &7u32.to_le_bytes());
+    assert_eq!(&bytes[84..], &[0, 1, 2, 3, 255]);
+    assert_eq!(
+        TrailInlineEvidenceRecord::<E>::from_ssz_bytes(&bytes[4..]).unwrap(),
+        records[0]
+    );
+    let evidence_body_root = block.body_root();
+    block.body_mut().trail_evidence_records_mut()[0].tx_index = 8;
+    assert_ne!(evidence_body_root, block.body_root());
 }
 
 #[tokio::test]

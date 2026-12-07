@@ -10,6 +10,7 @@ import json
 import os
 import random
 import re
+import struct
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -66,6 +67,8 @@ TRAIL_METRICS = [
     "trail_fee_burned_amount_wei",
     "trail_fee_conservation_violation",
 ]
+
+ACTIVE_VALIDATOR_STATUSES = {"active_ongoing", "active_exiting", "active_slashed"}
 
 
 Edge = Tuple[int, int]
@@ -373,6 +376,125 @@ def beacon_genesis(cl_api: str) -> Dict[str, int]:
     }
 
 
+def balance_gini(balances: Iterable[int]) -> float:
+    ordered = sorted(balances)
+    total = sum(ordered)
+    if not ordered or ordered[0] < 0 or total <= 0:
+        raise ValueError("Gini requires nonnegative balances with a positive total")
+    count = len(ordered)
+    distance = sum((2 * rank - count + 1) * amount for rank, amount in enumerate(ordered))
+    return distance / (count * total)
+
+
+def canonical_validator_header(cl_api: str, slot: int) -> Dict[str, Any]:
+    header = get_json(f"{cl_api}/eth/v1/beacon/headers/{slot}")
+    data = header["data"]
+    message = data["header"]["message"]
+    if not data["canonical"] or int(message["slot"]) != slot:
+        raise ValueError(f"no canonical block for snapshot slot {slot}")
+    return {
+        "block_root": data["root"],
+        "state_root": message["state_root"],
+        "finalized": header.get("finalized"),
+    }
+
+
+def validator_gini_snapshot(cl_api: str, slot: int, slots_per_epoch: int) -> Dict[str, Any]:
+    header = canonical_validator_header(cl_api, slot)
+    root = header["state_root"]
+    states = f"{cl_api}/eth/v1/beacon/states"
+    response = get_json(f"{states}/{root}/validators")
+    if response.get("execution_optimistic"):
+        raise ValueError(f"beacon state {root} is execution optimistic")
+    active = {}
+    for row in response["data"]:
+        if row["status"] not in ACTIVE_VALIDATOR_STATUSES:
+            continue
+        index = int(row["index"])
+        if index < 0 or index in active:
+            raise ValueError(f"invalid or duplicate active validator index {index}")
+        active[index] = {
+            "validator_index": index,
+            "effective_balance_gwei": int(row["validator"]["effective_balance"]),
+            "beacon_balance_gwei": int(row["balance"]),
+        }
+    validators = [active[index] for index in sorted(active)]
+    return {
+        "slot": slot,
+        "epoch": slot // slots_per_epoch,
+        **header,
+        "finalized": response.get("finalized"),
+        "validator_count": len(validators),
+        "effective_stake_gini": balance_gini(row["effective_balance_gwei"] for row in validators),
+        "beacon_balance_gini": balance_gini(row["beacon_balance_gwei"] for row in validators),
+        "validators": validators,
+    }
+
+
+def collect_validator_gini(
+    cl_api: str, start_slot: int, end_slot: int, slots_per_epoch: int,
+    genesis_time: int, seconds_per_slot: int,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    pre = max(0, start_slot - 1)
+    post = end_slot - 1
+    first_epoch_end = start_slot + slots_per_epoch - 1 - start_slot % slots_per_epoch
+    epoch_ends = range(first_epoch_end, end_slot, slots_per_epoch)
+    slots = sorted({pre, post, *epoch_ends})
+    snapshots = []
+    errors = []
+    for slot in slots:
+        # Read while the target block's state is still available in Lighthouse's
+        # hot database. The workload has its own scheduler.
+        delay = genesis_time + (slot + 1) * seconds_per_slot + 0.25 - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            snapshots.append(validator_gini_snapshot(cl_api, slot, slots_per_epoch))
+        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+            errors.append({"slot": slot, "error": str(exc)})
+    return snapshots, errors
+
+
+def finalize_validator_gini(
+    cl_api: str, start_slot: int, end_slot: int,
+    snapshots: List[Dict[str, Any]], errors: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    pre = max(0, start_slot - 1)
+    post = end_slot - 1
+    canonical = []
+    issues = list(errors)
+    for snapshot in snapshots:
+        slot = snapshot["slot"]
+        try:
+            header = canonical_validator_header(cl_api, slot)
+            if header["block_root"] != snapshot["block_root"] or header["state_root"] != snapshot["state_root"]:
+                raise ValueError(f"sampled block at slot {slot} is no longer canonical")
+            canonical.append({**snapshot, "finalized": header["finalized"]})
+        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+            issues.append({"slot": slot, "error": str(exc)})
+    snapshots = canonical
+    errors = issues
+    captured = {snapshot["slot"]: snapshot for snapshot in snapshots}
+    result = {
+        "status": "ok" if not errors else "partial" if snapshots else "unavailable",
+        "population": "active beacon validators",
+        "pre_slot": pre,
+        "post_slot": post,
+        "snapshots": snapshots,
+        "errors": errors,
+    }
+    if pre in captured and post in captured:
+        before, after = captured[pre], captured[post]
+        same_cohort = [row["validator_index"] for row in before["validators"]] == [
+            row["validator_index"] for row in after["validators"]
+        ]
+        result["same_endpoint_cohort"] = same_cohort
+        if same_cohort:
+            for metric in ("effective_stake_gini", "beacon_balance_gini"):
+                result[f"{metric}_delta"] = after[metric] - before[metric]
+    return result
+
+
 def selected_private_keys(args: argparse.Namespace) -> List[str]:
     if args.sender_count < 1:
         raise ValueError("--sender-count must be resolved to at least one sender before workload starts")
@@ -586,12 +708,24 @@ def run_workload(
     last_send_monotonic = max((tx["send_monotonic"] for tx in txs if "send_monotonic" in tx), default=None)
     last_send_unix = max((tx["send_unix"] for tx in txs if "send_unix" in tx), default=None)
 
+    receipt_observation_seconds = getattr(args, "receipt_observation_seconds", None)
+    receipt_cutoff_unix = None
+    if receipt_observation_seconds is not None:
+        receipt_cutoff_unix = time.time() + receipt_observation_seconds
+        time.sleep(receipt_observation_seconds)
+
     def wait_receipt(tx_record: Dict[str, Any]) -> Dict[str, Any]:
         w3 = Web3(Web3.HTTPProvider(endpoints.el_rpcs[tx_record["origin"]], request_kwargs={"timeout": 10}))
         w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-        receipt = wait_for_transaction_receipt_with_retry(w3, tx_record["tx_hash"], args.receipt_timeout)
+        if receipt_cutoff_unix is None:
+            receipt = wait_for_transaction_receipt_with_retry(w3, tx_record["tx_hash"], args.receipt_timeout)
+        else:
+            receipt = w3.eth.get_transaction_receipt(tx_record["tx_hash"])
         receipt_monotonic = time.monotonic()
-        tx_record.update(receipt_fields(w3, receipt, tx_record, receipt_monotonic, genesis_time, seconds_per_slot))
+        fields = receipt_fields(w3, receipt, tx_record, receipt_monotonic, genesis_time, seconds_per_slot)
+        if receipt_cutoff_unix is not None and fields["included_block_timestamp"] >= receipt_cutoff_unix:
+            raise TimeoutError("transaction included after the shared receipt cutoff")
+        tx_record.update(fields)
         return tx_record
 
     if args.wait_receipts_after_send:
@@ -688,6 +822,7 @@ def run_workload(
         "first_send_unix": first_send_unix or 0.0,
         "last_send_unix": last_send_unix or 0.0,
         "wait_receipts_after_send": args.wait_receipts_after_send,
+        "receipt_cutoff_unix": receipt_cutoff_unix,
         "receipt_elapsed_seconds": receipt_elapsed,
         "observed_receipt_throughput_tps": (success_count / receipt_elapsed) if receipt_elapsed > 0 else 0.0,
         "observed_receipt_latency_seconds": latency_summary(receipt_latencies),
@@ -838,6 +973,8 @@ def collect_blocks(
         message = response.json()["data"]["message"]
         body = message.get("body", {})
         inline_records = body.get("trail_evidence_records") or body.get("trailEvidenceRecords") or []
+        execution = body.get("execution_payload") or body.get("executionPayload") or {}
+        transaction_hashes = [execution_transaction_hash(tx) for tx in execution.get("transactions", [])]
         for record_index, record in enumerate(inline_records):
             path = [int(v) for v in record.get("relay_path", [])]
             slot = int(message["slot"])
@@ -848,7 +985,7 @@ def collect_blocks(
                     "slot": slot,
                     "proposer_index": int(message["proposer_index"]),
                     "record_index": record_index,
-                    "tx_hash": record.get("tx_hash"),
+                    "tx_hash": evidence_transaction_hash(record, transaction_hashes),
                     "epoch": evidence_epoch,
                     "inclusion_epoch": inclusion_epoch,
                     "credit_eligible": evidence_epoch == inclusion_epoch,
@@ -903,12 +1040,29 @@ def normalized_hash(value: Any) -> str:
     return text if text.startswith("0x") else "0x" + text
 
 
-def trail_record_ssz(record: Dict[str, Any]) -> bytes:
+def evidence_transaction_hash(record: Dict[str, Any], transaction_hashes: Sequence[str]) -> str:
+    if record.get("tx_index") is None:
+        return normalized_hash(record.get("tx_hash"))
+    index = int(record["tx_index"])
+    if not 0 <= index < len(transaction_hashes):
+        raise ValueError(f"TRAIL transaction index {index} outside execution payload")
+    return normalized_hash(transaction_hashes[index])
+
+
+TRAIL_RECORD_FIXED_SSZ_BYTES = 8 + 8 + 8 + 4 + 48  # Excludes the transaction reference.
+
+
+def trail_record_ssz(record: Dict[str, Any], index_bytes: int) -> bytes:
     path = [int(value) for value in record.get("relay_path", [])]
-    fixed_size = 32 + 8 + 8 + 8 + 4 + 48
+    tx_index = record.get("tx_index")
+    reference = (
+        int(tx_index).to_bytes(4, "little") if tx_index is not None
+        else decoded_bytes(record.get("tx_hash", ""), 32)
+    )
+    fixed_size = len(reference) + TRAIL_RECORD_FIXED_SSZ_BYTES
     fixed = b"".join(
         [
-            decoded_bytes(record.get("tx_hash", ""), 32),
+            reference,
             int(record.get("epoch", 0)).to_bytes(8, "little"),
             int(record.get("priority_fee_wei", 0)).to_bytes(8, "little"),
             int(record.get("irrecoverable_cost_wei", 0)).to_bytes(8, "little"),
@@ -916,17 +1070,49 @@ def trail_record_ssz(record: Dict[str, Any]) -> bytes:
             decoded_bytes(record.get("aggregate_signature", ""), 48),
         ]
     )
-    return fixed + b"".join(value.to_bytes(8, "little") for value in path)
+    return fixed + b"".join(value.to_bytes(index_bytes, "little") for value in path)
 
 
-def trail_evidence_list_ssz(records: List[Dict[str, Any]]) -> bytes:
-    encoded = [trail_record_ssz(record) for record in records]
+def trail_evidence_list_ssz(records: List[Dict[str, Any]], index_bytes: int) -> bytes:
+    encoded = [trail_record_ssz(record, index_bytes) for record in records]
     cursor = 4 * len(encoded)
     offsets = []
     for item in encoded:
         offsets.append(cursor.to_bytes(4, "little"))
         cursor += len(item)
     return b"".join(offsets + encoded)
+
+
+def trail_evidence_in_block_ssz(
+    block_ssz: bytes, records: List[Dict[str, Any]]
+) -> Tuple[bytes, int]:
+    if not records:
+        return b"", 0
+
+    # SignedBeaconBlock.message and BeaconBlock.body are variable SSZ fields.
+    message_start, = struct.unpack_from("<I", block_ssz)
+    body_offset, = struct.unpack_from("<I", block_ssz, message_start + 8 + 8 + 32 + 32)
+    body_start = message_start + body_offset
+    # The common TRAIL body prefix is RANDAO, Eth1Data, graffiti, and the
+    # evidence root. The evidence-list offset is followed by proposer slashings.
+    offset_position = body_start + 96 + 72 + 32 + 32
+    evidence_offset, next_offset = struct.unpack_from("<II", block_ssz, offset_position)
+    start, end = body_start + evidence_offset, body_start + next_offset
+    if not offset_position + 8 <= start <= end <= len(block_ssz):
+        raise ValueError("invalid TRAIL evidence offsets in signed block SSZ")
+
+    payload = block_ssz[start:end]
+    index_count = sum(len(record["relay_path"]) for record in records)
+    uses_tx_indices = records[0].get("tx_index") is not None
+    if any((record.get("tx_index") is not None) != uses_tx_indices for record in records):
+        raise ValueError("mixed TRAIL transaction reference formats in one block")
+    tx_reference_bytes = 4 if uses_tx_indices else 32
+    fixed_bytes = len(records) * (4 + TRAIL_RECORD_FIXED_SSZ_BYTES + tx_reference_bytes)
+    for index_bytes in ((1,) if uses_tx_indices else (1, 8)):
+        if len(payload) == fixed_bytes + index_count * index_bytes:
+            if payload == trail_evidence_list_ssz(records, index_bytes):
+                return payload, index_bytes
+    raise ValueError("TRAIL evidence in signed block SSZ does not match the JSON records")
 
 
 def collect_window_blocks(
@@ -984,7 +1170,8 @@ def collect_window_blocks(
                 "block_root": block_root,
                 "proposer_index": proposer,
                 "record_index": record_index,
-                "tx_hash": normalized_hash(record.get("tx_hash")),
+                "tx_hash": evidence_transaction_hash(record, transaction_hashes),
+                "tx_index": int(record["tx_index"]) if record.get("tx_index") is not None else None,
                 "epoch": evidence_epoch,
                 "inclusion_epoch": inclusion_epoch,
                 "credit_eligible": evidence_epoch == inclusion_epoch and bool(path),
@@ -1014,7 +1201,6 @@ def collect_window_blocks(
             if int(measurement_by_hash[tx_hash].get("origin", -1)) == proposer
             and tx_hash not in all_evidence_tx_hashes
         }
-        evidence_payload = trail_evidence_list_ssz(inline_records)
         ssz_response = requests.get(
             f"{endpoint}/eth/v2/beacon/blocks/{slot}",
             headers={"Accept": "application/octet-stream"},
@@ -1023,10 +1209,12 @@ def collect_window_blocks(
         ssz_response.raise_for_status()
         block_ssz = ssz_response.content
         (ssz_dir / f"slot_{slot}.ssz").write_bytes(block_ssz)
+        evidence_payload, path_index_bytes = trail_evidence_in_block_ssz(block_ssz, inline_records)
         evidence_occurrences = block_ssz.count(evidence_payload) if evidence_payload else 0
         hop_histogram = Counter(str(row["hop_count"]) for row in slot_records)
         identity_count = sum(row["path_len"] for row in slot_records)
         record_count = len(slot_records)
+        tx_index_count = sum(row["tx_index"] is not None for row in slot_records)
         audit_rows.append(
             {
                 "slot": slot,
@@ -1052,12 +1240,13 @@ def collect_window_blocks(
                 "evidence_ssz_bytes": len(evidence_payload),
                 "evidence_ssz_occurrences_in_block": evidence_occurrences,
                 "evidence_list_offset_bytes": 4 * record_count,
-                "record_tx_hash_bytes": 32 * record_count,
+                "record_tx_hash_bytes": 32 * (record_count - tx_index_count),
+                "record_tx_index_bytes": 4 * tx_index_count,
                 "record_epoch_bytes": 8 * record_count,
                 "record_fee_fields_bytes": 16 * record_count,
                 "record_path_offset_bytes": 4 * record_count,
                 "record_signature_bytes": 48 * record_count,
-                "record_identity_bytes": 8 * identity_count,
+                "record_identity_bytes": path_index_bytes * identity_count,
                 "unique_aggregate_signatures": len({row["aggregate_signature_hex"] for row in slot_records}),
                 "transaction_hashes": transaction_hashes,
                 "measurement_transaction_hashes": sorted(measurement_hashes),
@@ -1117,6 +1306,7 @@ def write_records_csv(path: Path, records: List[Dict[str, Any]]) -> None:
         "proposer_index",
         "record_index",
         "tx_hash",
+        "tx_index",
         "epoch",
         "inclusion_epoch",
         "credit_eligible",
@@ -1226,13 +1416,19 @@ def command_run(args: argparse.Namespace) -> Dict[str, Any]:
         "start_unix": measurement_start_unix,
         "end_unix": measurement_end_unix,
     }
-    workload = run_workload(
-        args,
-        endpoints,
-        phase="measurement",
-        schedule_start_unix=float(measurement_start_unix),
-        prepared=prepared,
-    )
+    with ThreadPoolExecutor(max_workers=1) as sampler:
+        gini_future = sampler.submit(
+            collect_validator_gini, endpoints.cl_apis[0], measurement_start_slot, measurement_end_slot,
+            args.slots_per_epoch, genesis["genesis_time"], args.seconds_per_slot,
+        )
+        workload = run_workload(
+            args,
+            endpoints,
+            phase="measurement",
+            schedule_start_unix=float(measurement_start_unix),
+            prepared=prepared,
+        )
+        gini_snapshots, gini_errors = gini_future.result()
     window_txs = [
         tx
         for tx in workload.get("txs", [])
@@ -1304,6 +1500,9 @@ def command_run(args: argparse.Namespace) -> Dict[str, Any]:
         "workload": workload,
         "blocks": blocks,
         "prometheus": collect_prometheus(endpoints.prometheus),
+        "validator_gini": finalize_validator_gini(
+            endpoints.cl_apis[0], measurement_start_slot, measurement_end_slot, gini_snapshots, gini_errors
+        ),
     }
     save_result(args.output_root / args.run_id, result)
     return result
@@ -1401,6 +1600,8 @@ def main() -> None:
     run.add_argument("--raw-tx-target-bytes", type=int, default=None,
                      help="Exact signed Type-2 transaction length; calibrate deterministic nonzero calldata before sending")
     run.add_argument("--receipt-timeout", type=int, default=90)
+    run.add_argument("--receipt-observation-seconds", type=int,
+                     help="Allow one shared drain period after sending, then query each receipt once")
     run.add_argument("--wait-receipts-after-send", action="store_true")
     run.add_argument("--seconds-per-slot", type=int, default=3)
     run.add_argument("--slots-per-epoch", type=int, default=8)

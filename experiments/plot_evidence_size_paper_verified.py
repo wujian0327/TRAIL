@@ -20,7 +20,7 @@ from plot_trail_relay_participation import configure_style
 from plot_evidence_size_comparison import read_rows
 
 FIGSIZE = (3.45, 2.55)
-HOPS = (1, 2, 4, 6, 8, 16)
+HOPS = (1, 2, 4, 6, 8, 10)
 SCHEMES = {
     "TRAIL": ("finalized_path_record", "compact_certificate", "#D55E00", "o", "-"),
     "Ersoy": ("relay_message", "combined_attached", "#009E73", "D", "-."),
@@ -49,6 +49,21 @@ def complete(row):
     return row is not None and row["evidence_scope"] == "complete_record" and row["encoded_evidence_bytes"]
 
 
+def path_evidence_bytes(row, hops, trail_index_bytes):
+    if not complete(row):
+        return nan
+    size = int(row["core_evidence_bytes"])
+    if row["scheme"] == "TRAIL":
+        signature_bytes = int(row["signature_bytes"])
+        if (int(row["identity_bytes"]), signature_bytes) != (8 * hops, 48):
+            raise ValueError(f"expected an 8-byte-index TRAIL certificate at {hops} hops")
+        size = signature_bytes + trail_index_bytes * hops
+    elif row["profile"] == "fig8_relay_evidence":
+        # The source table classifies the required relay reward shares as metadata.
+        size += int(row["metadata_bytes"])
+    return size
+
+
 def style(axis, major_axis):
     axis.spines[["top", "right"]].set_visible(False)
     axis.spines[["bottom", "left"]].set_linewidth(0.9)
@@ -62,31 +77,32 @@ def make_size_plot(rows, *, trail_index_bytes=1):
     fig.subplots_adjust(left=0.18, right=0.97, bottom=0.18, top=0.97)
     for scheme, (_, _, color, marker, linestyle) in SCHEMES.items():
         entries = [get_row(rows, scheme, hops) for hops in HOPS]
-        sizes = [int(row["encoded_evidence_bytes"]) if complete(row) else nan
-                 for row in entries]
-        if scheme == "TRAIL" and trail_index_bytes == 1:
-            for i, (hops, row) in enumerate(zip(HOPS, entries, strict=True)):
-                if not complete(row) or (int(row["identity_bytes"]), int(row["signature_bytes"])) != (8 * hops, 48):
-                    raise ValueError(f"expected an 8-byte-index TRAIL certificate at {hops} hops")
-                # Model a fixed u8 layout, retaining the measured certificate's framing.
-                sizes[i] -= 7 * hops
+        if any(row is None for row in entries):
+            missing = [hops for hops, row in zip(HOPS, entries, strict=True) if row is None]
+            raise ValueError(f"missing {scheme} evidence rows at relay hops {missing}")
+        sizes = [path_evidence_bytes(row, hops, trail_index_bytes)
+                 for hops, row in zip(HOPS, entries, strict=True)]
         axis.plot(HOPS, sizes, color=color, linestyle=linestyle, marker=marker,
                   markerfacecolor="white", markeredgewidth=1.0, markersize=4.5,
-                  linewidth=1.2, label=scheme)
+                  linewidth=1.2, label=scheme, zorder=3 if scheme == "TRAIL" else 2)
         if not any(complete(row) for row in entries):
             axis.text(0.99, 0.04, f"{scheme}: N/A", transform=axis.transAxes, ha="right")
     style(axis, "y")
     axis.set_yscale("log")
-    axis.set_ylim(64 if trail_index_bytes == 1 else 69, 6400)
-    axis.yaxis.set_major_locator(FixedLocator([80, 160, 320, 640, 1280, 2560, 5120]))
+    axis.set_ylim(37, 4000)
+    axis.yaxis.set_major_locator(FixedLocator([40, 80, 160, 320, 640, 1280, 2560]))
     axis.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:,.0f}"))
     axis.yaxis.set_minor_locator(NullLocator())
-    axis.set_xlim(0.6, 16.45)
+    axis.set_xlim(0.6, HOPS[-1] + 0.35)
     axis.set_xticks(HOPS)
     axis.set_xlabel("Relay Hops")
     axis.set_ylabel("Evidence Size (Bytes)")
 
-    axis.legend(loc="upper left", ncols=3, columnspacing=0.75,
+    by_height = sorted(axis.lines, key=lambda line: line.get_ydata()[-1])
+    columns = 3
+    # Matplotlib fills columns first, so split the intended row order by column.
+    legend_handles = [line for column in range(columns) for line in by_height[column::columns]]
+    axis.legend(handles=legend_handles, loc="upper left", ncols=columns, columnspacing=0.75,
                 handlelength=1.4, **LEGEND)
     return fig
 
@@ -158,7 +174,7 @@ def main():
                         default=ROOT / "figures/trail_evidence")
     parser.add_argument("--figure", choices=("a", "b", "both"), default="both")
     parser.add_argument("--trail-index-bytes", type=int, choices=(1, 8), default=1,
-                        help="Fig. A TRAIL index width. The 1B series is a fixed-width encoding model.")
+                        help="Fig. A TRAIL model: 48B BLS signature with 1B or 8B validator indices.")
     args = parser.parse_args()
     rows = read_rows(args.input_dir / "evidence_size_comparison.csv")
     args.output_dir.mkdir(parents=True, exist_ok=True)

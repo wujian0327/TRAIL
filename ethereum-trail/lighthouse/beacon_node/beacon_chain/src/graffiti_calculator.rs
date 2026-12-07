@@ -10,7 +10,10 @@ use std::{fmt::Debug, str::FromStr, time::Duration};
 use task_executor::TaskExecutor;
 use tracing::{debug, error, warn};
 use typenum::U48;
-use types::{ChainSpec, EthSpec, GRAFFITI_BYTES_LEN, Graffiti, Hash256, TrailInlineEvidenceRecord};
+use types::{
+    ChainSpec, EthSpec, GRAFFITI_BYTES_LEN, Graffiti, Hash256, TrailInlineEvidenceRecord,
+    Transactions,
+};
 
 const ENGINE_VERSION_AGE_LIMIT_EPOCH_MULTIPLE: u32 = 6; // 6 epochs
 const ENGINE_VERSION_CACHE_REFRESH_EPOCH_MULTIPLE: u32 = 2; // 2 epochs
@@ -170,9 +173,14 @@ impl<T: BeaconChainTypes> GraffitiCalculator<T> {
 
 pub fn trail_tx_evidence_records_from_json<E: EthSpec>(
     evidence: Option<serde_json::Value>,
+    transactions: Option<&Transactions<E>>,
     spec: &ChainSpec,
 ) -> VariableList<TrailInlineEvidenceRecord<E>, E::MaxBlobCommitmentsPerBlock> {
     let Some(evidence) = evidence else {
+        return VariableList::empty();
+    };
+    let Some(transactions) = transactions else {
+        warn!("TRAIL path records require the full execution payload");
         return VariableList::empty();
     };
     let parsed = match serde_json::from_value::<TrailBlockEvidence>(evidence) {
@@ -182,7 +190,7 @@ pub fn trail_tx_evidence_records_from_json<E: EthSpec>(
             return VariableList::empty();
         }
     };
-    let built = parsed.inline_records::<E>(spec);
+    let built = parsed.inline_records::<E>(transactions, spec);
     for omission in &built.omitted {
         warn!(tx_hash = %omission.tx_hash, reason = %omission.reason, "TRAIL path certificate omitted");
     }
@@ -231,7 +239,11 @@ struct TrailInlineBuild<E: EthSpec> {
 }
 
 impl TrailBlockEvidence {
-    fn inline_records<E: EthSpec>(self, spec: &ChainSpec) -> TrailInlineBuild<E> {
+    fn inline_records<E: EthSpec>(
+        self,
+        transactions: &Transactions<E>,
+        spec: &ChainSpec,
+    ) -> TrailInlineBuild<E> {
         let max_paths = spec.trail_config.max_paths_per_block as usize;
         let max_len = spec.trail_config.max_path_evidence_len as usize;
         let mut result = TrailInlineBuild {
@@ -239,6 +251,7 @@ impl TrailBlockEvidence {
             omitted: Vec::new(),
         };
         let mut work = 0u64;
+        let mut tx_indices = std::collections::HashSet::new();
         for tx in self.transactions {
             let tx_hash = tx
                 .tx_hash
@@ -251,15 +264,21 @@ impl TrailBlockEvidence {
                 });
                 continue;
             }
-            match tx.inline_record::<E>(max_len) {
+            match tx.inline_record::<E>(transactions, max_len) {
                 Ok(record) => {
                     let next_work = work.saturating_add(record.relay_path.len() as u64);
-                    if next_work > spec.trail_config.evidence_work_limit {
+                    if tx_indices.contains(&record.tx_index) {
+                        result.omitted.push(TrailCertificateOmission {
+                            tx_hash,
+                            reason: "duplicate_transaction_index".into(),
+                        });
+                    } else if next_work > spec.trail_config.evidence_work_limit {
                         result.omitted.push(TrailCertificateOmission {
                             tx_hash,
                             reason: "evidence_work_limit".into(),
                         });
                     } else {
+                        tx_indices.insert(record.tx_index);
                         work = next_work;
                         result.records.push(record);
                     }
@@ -276,6 +295,8 @@ impl TrailBlockEvidence {
 #[derive(Deserialize)]
 struct TrailTxEvidence {
     #[serde(default)]
+    index: Option<u64>,
+    #[serde(default)]
     aggregate_signature: Option<String>,
     #[serde(default)]
     tx_hash: Option<String>,
@@ -289,6 +310,7 @@ struct TrailTxEvidence {
 impl TrailTxEvidence {
     fn inline_record<E: EthSpec>(
         self,
+        transactions: &Transactions<E>,
         max_len: usize,
     ) -> Result<TrailInlineEvidenceRecord<E>, String> {
         let signature = self
@@ -304,12 +326,16 @@ impl TrailTxEvidence {
         if hex_bytes_exact::<32>(&self.metadata.tx_hash) != Some(tx_hash) {
             return Err("transaction_metadata_mismatch".into());
         }
-        let mut path = Vec::with_capacity(self.metadata.paths.len().saturating_add(1));
-        path.push(self.metadata.origin_relay_validator_index);
-        for edge in self.metadata.paths {
-            path.push(edge.to);
-        }
-        if path.is_empty() || path.len() > max_len {
+        let tx_index = self
+            .index
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(|| "missing_or_invalid_transaction_index".to_string())?;
+        let path = std::iter::once(self.metadata.origin_relay_validator_index)
+            .chain(self.metadata.paths.into_iter().map(|edge| edge.to))
+            .map(u8::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "validator_index_out_of_u8_range".to_string())?;
+        if path.len() > max_len {
             return Err("invalid_path_length".into());
         }
         if path.iter().collect::<std::collections::HashSet<_>>().len() != path.len() {
@@ -327,14 +353,21 @@ impl TrailTxEvidence {
             .unwrap_or(0);
         let relay_path =
             VariableList::new(path).map_err(|e| format!("invalid TRAIL inline relay path: {e}"))?;
-        Ok(TrailInlineEvidenceRecord {
-            tx_hash: Hash256::from_slice(&tx_hash),
+        let record = TrailInlineEvidenceRecord {
+            tx_index,
             epoch: self.metadata.epoch,
             priority_fee_wei,
             irrecoverable_cost_wei,
             relay_path,
             aggregate_signature,
-        })
+        };
+        let actual_hash =
+            TrailInlineEvidenceRecord::<E>::transaction_hash_at(transactions, tx_index)
+                .ok_or_else(|| "transaction_index_out_of_bounds".to_string())?;
+        if actual_hash != Hash256::from_slice(&tx_hash) {
+            return Err("transaction_index_hash_mismatch".into());
+        }
+        Ok(record)
     }
 }
 
@@ -457,25 +490,56 @@ mod tests {
     use tracing::info;
     use types::{ChainSpec, GRAFFITI_BYTES_LEN, Graffiti, MinimalEthSpec};
 
-    fn per_path_response(count: usize) -> serde_json::Value {
-        serde_json::json!({"signature_scheme":"per_path_v1", "transactions": (0..count).map(|index| {
-            let hash = format!("0x{:064x}", index.saturating_add(1));
-            serde_json::json!({"tx_hash":hash,"aggregate_signature":format!("0x{}", hex::encode([index as u8;48])),
-                "metadata":{"tx_hash":hash,"epoch":7,"origin_relay_validator_index":0,"paths":[{"to":1}]}})
-        }).collect::<Vec<_>>()})
+    fn per_path_response(count: usize) -> (serde_json::Value, types::Transactions<MinimalEthSpec>) {
+        let transactions = ssz_types::VariableList::new(
+            (0..count)
+                .map(|index| ssz_types::VariableList::new(index.to_le_bytes().to_vec()).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let evidence = (0..count)
+            .map(|index| {
+                let hash = super::TrailInlineEvidenceRecord::<MinimalEthSpec>::transaction_hash_at(
+                    &transactions,
+                    u32::try_from(index).unwrap(),
+                )
+                .unwrap();
+                let hash = format!("{hash:#x}");
+                serde_json::json!({
+                    "index": index,
+                    "tx_hash": hash,
+                    "aggregate_signature": format!("0x{}", hex::encode([index as u8; 48])),
+                    "metadata": {
+                        "tx_hash": hash,
+                        "epoch": 7,
+                        "origin_relay_validator_index": 0,
+                        "paths": [{"to": 1}],
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        (
+            serde_json::json!({"signature_scheme": "per_path_v1", "transactions": evidence}),
+            transactions,
+        )
     }
 
     #[test]
     fn trail_per_path_packing_preserves_signatures_and_reports_1024_cap() {
         let spec = ChainSpec::minimal();
-        let parsed: super::TrailBlockEvidence =
-            serde_json::from_value(per_path_response(1025)).unwrap();
-        let built = parsed.inline_records::<MinimalEthSpec>(&spec);
+        let (response, transactions) = per_path_response(1025);
+        let omitted_hash = response["transactions"][1024]["tx_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
         assert_eq!(built.records.len(), 1024);
         assert_eq!(built.omitted.len(), 1);
-        assert_eq!(built.omitted[0].tx_hash, format!("0x{:064x}", 1025));
+        assert_eq!(built.omitted[0].tx_hash, omitted_hash);
         assert_eq!(built.omitted[0].reason, "max_paths_per_block");
         for (index, record) in built.records.iter().enumerate() {
+            assert_eq!(record.tx_index, u32::try_from(index).unwrap());
             assert_eq!(record.aggregate_signature.as_ref(), &[index as u8; 48]);
             assert_eq!(record.relay_path.as_ref(), &[0, 1]);
         }
@@ -488,7 +552,7 @@ mod tests {
     #[test]
     fn trail_per_path_packing_does_not_fall_back_to_block_signature() {
         let spec = ChainSpec::minimal();
-        let mut response = per_path_response(2);
+        let (mut response, transactions) = per_path_response(2);
         response["aggregate_signature"] =
             response["transactions"][0]["aggregate_signature"].clone();
         response["transactions"][0]
@@ -496,14 +560,9 @@ mod tests {
             .unwrap()
             .remove("aggregate_signature");
         let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
-        let built = parsed.inline_records::<MinimalEthSpec>(&spec);
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
         assert_eq!(built.records.len(), 1);
-        let mut expected_hash = [0u8; 32];
-        expected_hash[31] = 2;
-        assert_eq!(
-            built.records[0].tx_hash,
-            types::Hash256::from_slice(&expected_hash)
-        );
+        assert_eq!(built.records[0].tx_index, 1);
         assert_eq!(
             built.omitted[0].reason,
             "missing_or_malformed_per_path_signature"
@@ -511,12 +570,34 @@ mod tests {
     }
 
     #[test]
+    fn trail_per_path_packing_checks_byte_index_boundaries() {
+        let spec = ChainSpec::minimal();
+        let (mut response, transactions) = per_path_response(3);
+        response["transactions"][0]["metadata"]["paths"][0]["to"] = serde_json::json!(255);
+        response["transactions"][1]["metadata"]["paths"][0]["to"] = serde_json::json!(256);
+        response["transactions"][2]["metadata"]["origin_relay_validator_index"] =
+            serde_json::json!(256);
+        let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
+
+        assert_eq!(built.records.len(), 1);
+        assert_eq!(built.records[0].relay_path.as_ref(), &[0, 255]);
+        assert_eq!(built.omitted.len(), 2);
+        assert!(
+            built
+                .omitted
+                .iter()
+                .all(|omission| omission.reason == "validator_index_out_of_u8_range")
+        );
+    }
+
+    #[test]
     fn trail_per_path_packing_reports_budget_and_malformed_paths() {
         let mut spec = ChainSpec::minimal();
         spec.trail_config.evidence_work_limit = 2;
-        let parsed: super::TrailBlockEvidence =
-            serde_json::from_value(per_path_response(3)).unwrap();
-        let built = parsed.inline_records::<MinimalEthSpec>(&spec);
+        let (response, transactions) = per_path_response(3);
+        let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
         assert_eq!(built.records.len(), 1);
         assert_eq!(built.omitted.len(), 2);
         assert!(
@@ -525,12 +606,39 @@ mod tests {
                 .iter()
                 .all(|r| r.reason == "evidence_work_limit")
         );
-        let mut response = per_path_response(1);
+        let (mut response, transactions) = per_path_response(1);
         response["transactions"][0]["metadata"]["paths"][0]["to"] = serde_json::json!(0);
         let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
-        let built = parsed.inline_records::<MinimalEthSpec>(&spec);
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
         assert!(built.records.is_empty());
         assert_eq!(built.omitted[0].reason, "repeated_path_identity");
+    }
+
+    #[test]
+    fn trail_per_path_packing_binds_indices_to_payload_transactions() {
+        let spec = ChainSpec::minimal();
+        let (mut response, transactions) = per_path_response(5);
+        response["transactions"][1] = response["transactions"][0].clone();
+        response["transactions"][2]["index"] = serde_json::json!(0);
+        response["transactions"][3]["index"] = serde_json::json!(5);
+        response["transactions"][4]["index"] = serde_json::json!(u64::from(u32::MAX) + 1);
+        let parsed: super::TrailBlockEvidence = serde_json::from_value(response).unwrap();
+        let built = parsed.inline_records::<MinimalEthSpec>(&transactions, &spec);
+        assert_eq!(built.records.len(), 1);
+        assert_eq!(built.records[0].tx_index, 0);
+        assert_eq!(
+            built
+                .omitted
+                .iter()
+                .map(|r| r.reason.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "duplicate_transaction_index",
+                "transaction_index_hash_mismatch",
+                "transaction_index_out_of_bounds",
+                "missing_or_invalid_transaction_index",
+            ]
+        );
     }
 
     const VALIDATOR_COUNT: usize = 48;

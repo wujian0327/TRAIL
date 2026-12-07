@@ -4,7 +4,7 @@ use trail::blockchain::transaction::Transaction;
 use trail::consensus::ValidatorRegistry;
 use trail::wallet::Wallet;
 
-pub const HOPS: [usize; 6] = [1, 2, 4, 6, 8, 16];
+pub const HOPS: [usize; 7] = [1, 2, 4, 6, 8, 10, 16];
 pub const BASE_TRANSACTION_BYTES: usize = 540;
 pub const REFERENCE_TRANSACTION_BYTES: usize = 300;
 // This is a field in the independently cross-checked NKN wire fixture.

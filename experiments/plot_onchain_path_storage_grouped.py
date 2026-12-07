@@ -13,15 +13,16 @@ from plot_trail_relay_participation_v2 import STYLES as PARTICIPATION_STYLES
 
 
 COMPRESSION = ROOT / "results/processed/block_validator_compression_v2/block_compression.csv"
-OUTPUT_PDF = ROOT / "figures/trail_evidence/onchain_path_evidence_storage.pdf"
+OUTPUT_PDF = ROOT / "figures/trail_overhead/onchain_path_evidence_storage.pdf"
 HOPS = 4
 VALIDATORS = 100
+GLOBAL_INDEX_BYTES = 8
 SIGNATURE_BYTES = 48
 ERSOY_FIELDS = (0, 3 * 33, 64, 0)
-COLORS = {
-    "TRAIL Compressed": PARTICIPATION_STYLES["Full TRAIL"]["color"],
-    "TRAIL Original": PARTICIPATION_STYLES["Fee-only"]["color"],
-    "Ersoy": PARTICIPATION_STYLES["Ersoy"]["color"],
+SERIES_STYLES = {
+    "TRAIL Compressed": ("TRAIL", PARTICIPATION_STYLES["Full TRAIL"]["color"]),
+    "TRAIL Original": ("TRAIL Uncompressed", PARTICIPATION_STYLES["Fee-only"]["color"]),
+    "Ersoy": ("Ersoy", PARTICIPATION_STYLES["Ersoy"]["color"]),
 }
 
 
@@ -54,9 +55,11 @@ def read_ersoy(input_file):
     return rows
 
 
-def result_row(scheme, count, fields, measurement, source, assumptions):
+def result_row(scheme, count, fields, measurement, source, assumptions, *, table_entries=0):
     index, relay_key, signature, identifier = fields
     per_path = sum(fields)
+    table_bytes = table_entries * GLOBAL_INDEX_BYTES
+    per_block = count * per_path + table_bytes
     return {
         "scheme": scheme,
         "measurement_type": measurement,
@@ -68,15 +71,20 @@ def result_row(scheme, count, fields, measurement, source, assumptions):
         "relay_public_key_bytes_per_path": relay_key,
         "signature_bytes_per_path": signature,
         "identifier_bytes_per_path": identifier,
+        "validator_table_entries_per_block": table_entries,
+        "validator_table_bytes_per_block": table_bytes,
         "core_evidence_bytes_per_path": per_path,
-        "core_evidence_bytes_per_block": count * per_path,
-        "core_evidence_kib_per_block": f"{count * per_path / 1024:.8f}",
+        "core_evidence_bytes_per_block": per_block,
+        "core_evidence_kb_per_block": f"{per_block / 1000:.8f}",
+        "core_evidence_kib_per_block": f"{per_block / 1024:.8f}",
         "source_reference": source,
         "assumptions": assumptions,
     }
 
 
 def build_comparison(compression_file, ersoy_file):
+    if not 1 <= VALIDATORS <= 256:
+        raise ValueError("The full validator table must fit in 1 B local indices")
     trail = read_trail_u8(compression_file)
     ersoy = read_ersoy(ersoy_file)
     source = compression_file.resolve()
@@ -85,18 +93,24 @@ def build_comparison(compression_file, ersoy_file):
     rows = []
     for count in BLOCK_SIZES:
         original, compressed = trail[HOPS, count]
-        for scheme, width, measured in [
-            ("TRAIL Original", 8, original), ("TRAIL Compressed", 1, compressed),
+        for scheme, width, measured, table_entries in [
+            ("TRAIL Original", GLOBAL_INDEX_BYTES, original, 0),
+            ("TRAIL Compressed", 1, compressed, VALIDATORS),
         ]:
-            row = result_row(
-                scheme, count, (HOPS * width, 0, SIGNATURE_BYTES, 0), "actual_serialized",
-                f"{source.as_posix()} (roster_high, 100 validators)",
-                "Synthetic Rust serialization fixture. One path per transaction and one 48 B BLS signature. "
-                f"{width} B per non-proposer index. Core fields only.",
+            if measured != count * (HOPS * width + SIGNATURE_BYTES):
+                raise ValueError(f"{scheme} source fields disagree with the 48B fixture for {count} transactions")
+            index_layout = (
+                "1 B block-local indices. One shared table per block stores one 8 B global "
+                f"Validator Index for each of the {VALIDATORS} validators." if table_entries
+                else "Direct 8 B non-proposer global indices."
             )
-            if row["core_evidence_bytes_per_block"] != measured:
-                raise ValueError(f"{scheme} fields disagree with encoded bytes for {count} transactions")
-            rows.append(row)
+            rows.append(result_row(
+                scheme, count, (HOPS * width, 0, SIGNATURE_BYTES, 0), "protocol_encoding_model",
+                f"{source.as_posix()} (roster_high, path index widths and 48 B signature)",
+                "One path per transaction with one 48 B BLS aggregate signature. "
+                f"{index_layout} Core fields only.",
+                table_entries=table_entries,
+            ))
         rows.append(result_row(
             "Ersoy", count, ERSOY_FIELDS, "assumption_based_estimate",
             ersoy[count]["source_reference"],
@@ -113,10 +127,10 @@ def render(rows):
     fig.subplots_adjust(left=0.15, right=0.975, top=0.97, bottom=0.19)
     axis.set_axisbelow(True)
     offsets = (-0.26, 0, 0.26)
-    for (scheme, color), offset in zip(COLORS.items(), offsets, strict=True):
+    for (scheme, (label, color)), offset in zip(SERIES_STYLES.items(), offsets, strict=True):
         values = [row["core_evidence_bytes_per_block"] / 1000 for row in rows if row["scheme"] == scheme]
         bars = axis.bar([group + offset for group in range(len(BLOCK_SIZES))], values, width=0.235,
-                        color=color, edgecolor=color, linewidth=0.35, label=scheme)
+                        color=color, edgecolor=color, linewidth=0.35, label=label)
         axis.bar_label(bars, fmt="%.1f", padding=2, fontsize=6.3)
     axis.set_ylim(0, 710)
     axis.set_xlim(-0.52, 2.52)

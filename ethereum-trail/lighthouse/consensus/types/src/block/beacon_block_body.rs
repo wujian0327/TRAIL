@@ -28,7 +28,7 @@ use crate::{
         ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
         ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionRequests,
         FullPayload, FullPayloadBellatrix, FullPayloadCapella, FullPayloadDeneb,
-        FullPayloadElectra, FullPayloadFulu, SignedBlsToExecutionChange,
+        FullPayloadElectra, FullPayloadFulu, SignedBlsToExecutionChange, Transactions,
     },
     exit::SignedVoluntaryExit,
     fork::{ForkName, map_fork_name},
@@ -60,12 +60,24 @@ pub const BLOB_KZG_COMMITMENTS_INDEX: usize = 11;
     arbitrary(bound = "E: EthSpec")
 )]
 pub struct TrailInlineEvidenceRecord<E: EthSpec> {
-    pub tx_hash: Hash256,
+    /// Zero-based position in the block's execution payload.
+    #[serde(with = "serde_utils::quoted_u32")]
+    pub tx_index: u32,
     pub epoch: u64,
     pub priority_fee_wei: u64,
     pub irrecoverable_cost_wei: u64,
-    pub relay_path: VariableList<u64, E::MaxValidatorsPerCommittee>,
+    /// Global validator indices encoded as one byte each in this devnet format.
+    pub relay_path: VariableList<u8, E::MaxValidatorsPerCommittee>,
     pub aggregate_signature: FixedVector<u8, U48>,
+}
+
+impl<E: EthSpec> TrailInlineEvidenceRecord<E> {
+    pub fn transaction_hash_at(transactions: &Transactions<E>, tx_index: u32) -> Option<Hash256> {
+        let transaction = transactions.get(usize::try_from(tx_index).ok()?)?;
+        Some(Hash256::from_slice(
+            alloy_primitives::keccak256(transaction.as_ref()).as_slice(),
+        ))
+    }
 }
 
 /// The body of a `BeaconChain` block, containing operations.

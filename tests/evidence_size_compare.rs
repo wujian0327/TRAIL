@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const COMPARISON: &str = "evidence_size_comparison.csv";
 const BREAKDOWN: &str = "evidence_size_breakdown.csv";
-const HOPS: [usize; 6] = [1, 2, 4, 6, 8, 16];
+const HOPS: [usize; 7] = [1, 2, 4, 6, 8, 10, 16];
 
 struct Scratch(PathBuf);
 

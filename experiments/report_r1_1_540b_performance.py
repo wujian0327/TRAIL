@@ -51,7 +51,12 @@ def summarize(summary, raw_sizes):
     core = signature + indices
     serialized = sum(block["evidence_ssz_bytes"] for block in blocks)
     count = sum(block["evidence_record_count"] for block in blocks)
-    assert serialized == core + 64 * count, "SSZ evidence byte decomposition mismatch"
+    tx_reference_bytes = sum(
+        block.get("record_tx_hash_bytes", 32 * block["evidence_record_count"])
+        + block.get("record_tx_index_bytes", 0)
+        for block in blocks
+    )
+    assert serialized == core + 32 * count + tx_reference_bytes, "SSZ evidence byte decomposition mismatch"
     txs = summary["workload"]["txs"]
     succeeded = [tx for tx in txs if tx.get("status") == 1]
     gas_limits = [tx.get("gas_limit", 21000) for tx in txs]
@@ -71,6 +76,7 @@ def summarize(summary, raw_sizes):
     last_included = max((tx["included_block_timestamp"] for tx in succeeded), default=window["end_unix"])
     row.update(transaction_bytes=denominator, bls_signature_bytes=signature, validator_index_bytes=indices,
         core_path_evidence_bytes=core, serialized_evidence_bytes=serialized,
+        transaction_reference_bytes=tx_reference_bytes,
         fixed_trail_body_fields_bytes=36*len(blocks),
         evidence_list_plus_fixed_body_fields_bytes=serialized+36*len(blocks),
         mean_core_evidence_bytes_per_certified_tx=core / count if count else None,

@@ -452,11 +452,17 @@ def collect_formal_prometheus(summary: dict[str, Any]) -> dict[str, Any]:
     end_unix = float(window.get("end_unix", 0.0))
     if not (start_unix and end_unix > start_unix):
         return {"error": "missing formal measurement window"}
+    verification_metrics = {
+        "evidence_verify": "trail_inline_evidence_verify_seconds",
+        "path_bls_verify": "trail_path_bls_verify_seconds",
+        "block_bls_verify": "trail_block_bls_verify_seconds",
+    }
     counters = {
-        "evidence_verify_seconds_sum": "trail_inline_evidence_verify_seconds_sum",
-        "evidence_verify_count": "trail_inline_evidence_verify_seconds_count",
         "gossip_block_verify_delay_ms_sum": "trail_gossip_block_verification_delay_milliseconds",
     }
+    for name, metric in verification_metrics.items():
+        counters[f"{name}_seconds_sum"] = f"{metric}_sum"
+        counters[f"{name}_count"] = f"{metric}_count"
     result: dict[str, Any] = {
         "endpoint": endpoint,
         "start_unix": start_unix,
@@ -472,21 +478,20 @@ def collect_formal_prometheus(summary: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             result[name] = None
             result[f"{name}_error"] = str(exc)
-    try:
-        buckets, p95 = prometheus_histogram_delta(
-            str(endpoint), "trail_inline_evidence_verify_seconds", start_unix, end_unix
-        )
-        result["evidence_verify_bucket_deltas"] = [
-            {"le": "+Inf" if math.isinf(boundary) else boundary, "count": count}
-            for boundary, count in buckets
-        ]
-        result["evidence_verify_p95_seconds"] = p95
-    except Exception as exc:
-        result["evidence_verify_p95_seconds"] = None
-        result["evidence_verify_p95_seconds_error"] = str(exc)
-    count = float(result.get("evidence_verify_count") or 0.0)
-    total = float(result.get("evidence_verify_seconds_sum") or 0.0)
-    result["evidence_verify_mean_seconds"] = total / count if count else 0.0
+    for name, metric in verification_metrics.items():
+        try:
+            buckets, p95 = prometheus_histogram_delta(str(endpoint), metric, start_unix, end_unix)
+            result[f"{name}_bucket_deltas"] = [
+                {"le": "+Inf" if math.isinf(boundary) else boundary, "count": count}
+                for boundary, count in buckets
+            ]
+            result[f"{name}_p95_seconds"] = p95
+        except Exception as exc:
+            result[f"{name}_p95_seconds"] = None
+            result[f"{name}_p95_seconds_error"] = str(exc)
+        count = float(result.get(f"{name}_count") or 0.0)
+        total = float(result.get(f"{name}_seconds_sum") or 0.0)
+        result[f"{name}_mean_seconds"] = total / count if count else 0.0
     return result
 
 def measurement_quality_checks(
