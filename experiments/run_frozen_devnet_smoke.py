@@ -21,6 +21,7 @@ from trail_devnet_runner import evidence_transaction_hash, execution_transaction
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PACKAGE = Path(os.environ.get("TRAIL_ETHEREUM_PACKAGE", "/tmp/ethereum-package"))
 DEFAULT_OUTPUT_ROOT = ROOT / "results" / "raw" / "frozen_v1_devnet"
 DEFAULT_REPORT = ROOT / "results" / "processed" / "frozen_v1_devnet_smoke.json"
 DEFAULT_ARGS_ROOT = ROOT / "results" / "raw" / "frozen_v1_devnet_args"
@@ -103,7 +104,7 @@ def _git_state(path: Path) -> dict:
 
 
 def collect_build_provenance(package: Path | None = None) -> dict:
-    package = package or Path("/home/wujian/ethereum-package")
+    package = package or DEFAULT_PACKAGE
     provenance = {
         "source_commit": capture(["git", "rev-parse", "HEAD"]),
         "source": _git_state(ROOT),
@@ -382,7 +383,7 @@ def main() -> int:
     parser.add_argument(
         "--package",
         type=Path,
-        default=Path(os.environ.get("TRAIL_ETHEREUM_PACKAGE", "/tmp/ethereum-package")),
+        default=DEFAULT_PACKAGE,
         help="Local ethpandaops/ethereum-package checkout",
     )
     parser.add_argument("--modes", default=",".join(MODES), help="Comma-separated subset of baseline,pathobs,trail")

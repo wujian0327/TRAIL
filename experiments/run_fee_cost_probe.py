@@ -33,8 +33,8 @@ def cost_specs(spec):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', type=Path, default=Path('experiments/configs/trail_fee_participation_cost_probe.yaml'))
-    parser.add_argument('--batch-dir', type=Path, default=Path('results/batches/fixed-g-cost-probe-v1'))
+    parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('--batch-dir', type=Path, required=True)
     parser.add_argument('--max-parallel', type=int, default=3)
     parser.add_argument('--postprocess', type=Path, help='Python report script to run after all cost batches validate')
     args = parser.parse_args()

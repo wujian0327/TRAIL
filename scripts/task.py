@@ -143,6 +143,33 @@ def task_trail_figures(args: argparse.Namespace) -> None:
         task_figure_group(target)(args)
 
 
+def task_paper_figures(args: argparse.Namespace) -> None:
+    output = Path(args.output_dir).resolve() if args.output_dir else ROOT / "figures/reproduced"
+    processed = output / "processed"
+    figures = str(output)
+    tables = str(processed)
+    commands = (
+        ("analysis/plot_trail_relay_participation_v2.py", "--active-relays", "--panels", "ac",
+         "--output-dir", figures),
+        ("analysis/plot_trail_relay_participation_v2.py", "--active-relays", "--panels", "b",
+         "--exclude-seed", "209", "--exclude-seed", "212", "--output-dir", figures),
+        ("experiments/plot_evidence_size_paper_verified.py", "--figure", "a", "--output-dir", figures),
+        ("experiments/plot_onchain_path_storage_grouped.py", "--pdf",
+         str(output / "onchain_path_evidence_storage.pdf")),
+        ("experiments/plot_bls_hop_latency.py", "--output", str(output / "bls_hop_latency.pdf")),
+        ("analysis/plot_trail_proposer_influence.py", "--compact", "--pdf",
+         str(output / "trail_proposer_influence_v2.pdf"), "--png",
+         str(output / "trail_proposer_influence_v2.png")),
+        ("analysis/plot_trail_coalition_favoritism.py", "--compact", "--output-dir", figures),
+        ("analysis/plot_trail_path_padding.py", "--compact", "--output-dir", figures),
+        ("analysis/plot_trail_transaction_flooding.py", "--compact", "--output-dir", figures),
+        ("analysis/plot_trail_incentive_fairness.py", "--processed-dir", tables, "--output-dir", figures),
+        ("analysis/plot_trail_outage_resilience.py", "--processed-dir", tables, "--output-dir", figures),
+    )
+    for command in commands:
+        run([PYTHON, *command])
+
+
 def task_frozen_devnet_check(args: argparse.Namespace) -> None:
     command = [PYTHON, "experiments/frozen_devnet_acceptance.py"]
     if args.artifact:
@@ -216,6 +243,7 @@ TASKS: dict[str, Callable[[argparse.Namespace], None]] = {
     "frozen-evidence-bench": task_frozen_evidence_bench,
     "trail-transaction-flooding-report": task_trail_transaction_flooding_report,
     "trail-participation-report": task_trail_participation_report,
+    "paper-figures": task_paper_figures,
     "trail-figures": task_trail_figures,
     "frozen-devnet-check": task_frozen_devnet_check,
     "frozen-devnet-smoke": task_frozen_devnet_smoke,
@@ -231,6 +259,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=sorted(TASKS))
     parser.add_argument("--config", help="Experiment config override.")
+    parser.add_argument("--output-dir", help="Output directory for paper-figures.")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-incomplete", action="store_true")

@@ -1,36 +1,23 @@
-#!/usr/bin/env python3
-"""Isolated, sequential PoS/TRAIL load pilot using optimized per-path certificates."""
-from __future__ import annotations
+"""Run and audit sized transactions on the paper Devnet."""
 
-import argparse
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
-import subprocess
 import signal
+import subprocess
 import sys
 import time
 import traceback
 from types import SimpleNamespace
 
 import run_frozen_devnet_experiments as devnet
+from devnet_path_audit import audit_live_certificates
 from run_frozen_devnet_smoke import collect_build_provenance, command_env
-from run_trail_per_path_smoke import audit_live_certificates
+from sized_devnet_audit import audit_sized_run
+
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class PilotSpec(devnet.RunSpec):
-    @property
-    def enclave(self):
-        return f"r1-path-{self.variant}-n{self.nodes}-l{self.load_tx_per_slot}-s{self.seed}"
-
-
-class SizedPilotSpec(PilotSpec):
-    @property
-    def enclave(self):
-        return f"r1-540-{self.variant}-n{self.nodes}-l{self.load_tx_per_slot}-s{self.seed}"
 
 
 def write_json(path, payload):
@@ -78,30 +65,16 @@ def save_client_logs(folder):
                            stderr=subprocess.STDOUT, text=True, check=False)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "experiments/configs/r1_1_path_performance_pilot.yaml")
-    parser.add_argument("--package", type=Path, default=Path("/home/wujian/ethereum-package"))
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-    config = json.loads(args.config.read_text())
+def run_trial_matrix(config, package, spec_class, *, dry_run):
     spec_args = SimpleNamespace(variants=None, seeds=None, nodes=None, loads=None, topologies=None)
-    target = config.get("raw_tx_target_bytes")
-    spec_class = SizedPilotSpec if target is not None else PilotSpec
+    target = config["raw_tx_target_bytes"]
     specs = [spec_class(**asdict(spec)) for spec in devnet.specs_from_config(config, spec_args)]
     specs.sort(key=lambda spec: (spec.load_tx_per_slot, spec.seed, spec.variant))
-    if args.dry_run:
+    if dry_run:
         print(json.dumps([asdict(spec) | {"run_id": spec.run_id, "enclave": spec.enclave} for spec in specs], indent=2))
         return 0
     setup_proxy_bypass()
-    reporter = str(ROOT / config.get("report_script", "experiments/report_r1_1_path_performance.py"))
-    if target is not None:
-        original_run = devnet.run
-        def sized_run(command, *, check=True):
-            if len(command) > 2 and command[1:3] == ["experiments/trail_devnet_runner.py", "run"]:
-                command = [*command, "--raw-tx-target-bytes", str(target)]
-            return original_run(command, check=check)
-        devnet.run = sized_run
+    reporter = str(ROOT / config["report_script"])
     def terminate(signum, frame):
         raise KeyboardInterrupt(f"Received signal {signum}")
     signal.signal(signal.SIGTERM, terminate)
@@ -109,11 +82,11 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "manifest.json"
     if manifest_path.exists():
-        raise RuntimeError("This pilot already has a manifest; use a new suite to preserve all attempts")
+        raise RuntimeError("This experiment already has a manifest; use a new suite to preserve all attempts")
     running_before = subprocess.check_output(["docker", "ps", "--format", "{{.Names}}"], text=True).splitlines()
     (root / "running_containers_before.txt").write_text("\n".join(running_before))
     owns_engine = not any(name.startswith("kurtosis-engine") for name in running_before)
-    provenance = collect_build_provenance(args.package)
+    provenance = collect_build_provenance(package)
     provenance["images"] = {}
     for image in [config["geth_image"], config["lighthouse_image"]]:
         value = json.loads(subprocess.check_output(["docker", "image", "inspect", image], text=True))[0]
@@ -132,30 +105,10 @@ def main():
                          .replace("cl_image: trail/lighthouse:dev", "cl_image: " + config["lighthouse_image"]))
 
     devnet.generate_args = generate
-    namespace = SimpleNamespace(output_root=root, package=args.package, resume=False, keep_enclaves=True)
+    namespace = SimpleNamespace(output_root=root, package=package, resume=False, keep_enclaves=True)
     active = None
     failures = []
     try:
-        if config.get("smoke_first", True):
-            smoke = replace(specs[0], variant="trail", nodes=4, topology="ring", load_tx_per_slot=16,
-                            measurement_epochs=2, finality_timeout=600, receipt_timeout=180)
-            active = smoke
-            manifest["stage"] = "optimized_client_smoke"
-            write_json(manifest_path, manifest)
-            public, private = registry(root, 4)
-            status, error = devnet.execute_run(smoke, namespace, provenance, public, private)
-            folder = root / smoke.run_id
-            save_client_logs(folder)
-            if status != "ok":
-                raise RuntimeError("Optimized-client smoke failed: " + error)
-            summary = json.loads((folder / "summary.json").read_text())
-            if target is not None:
-                from sized_devnet_audit import audit_sized_run
-                audit_sized_run(folder, summary, target)
-            audit_live_certificates(smoke, summary, folder, "after")
-            manifest["smoke"] = dict(status="passed", summary_path=str(folder / "summary.json"))
-            devnet.remove_enclave(smoke.enclave)
-            active = None
         public, private = registry(root, specs[0].nodes)
         for index, spec in enumerate(specs):
             active = spec
@@ -168,13 +121,12 @@ def main():
             folder = root / spec.run_id
             try:
                 save_client_logs(folder)
-                if status == "ok" and target is not None:
-                    from sized_devnet_audit import audit_sized_run
+                if status == "ok":
                     audit_sized_run(folder, json.loads((folder / "summary.json").read_text()), target)
                     entry["transaction_audit"] = "passed"
                 if status == "ok" and spec.variant == "trail":
                     summary = json.loads((folder / "summary.json").read_text())
-                    audit_live_certificates(spec, summary, folder, "after")
+                    audit_live_certificates(summary, folder)
                     entry["per_path_certificate_audit"] = "passed"
             except Exception:
                 status, error = "failed", traceback.format_exc()
@@ -206,7 +158,3 @@ def main():
         write_json(manifest_path, manifest)
         subprocess.run([sys.executable, reporter, "--root", str(root)], check=False)
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -769,7 +769,7 @@ def main() -> None:
         args.processed_dir / GROUPS_CSV.name,
         *outputs,
     ):
-        print(path.relative_to(ROOT))
+        print(path)
 
 
 if __name__ == "__main__":

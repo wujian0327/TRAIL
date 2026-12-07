@@ -27,8 +27,6 @@ Each cell reports Mean / P95 / P99 in milliseconds.
 | 8 | 16 | 1.953 / 2.227 / 2.386 | 3.403 / 3.713 / 3.839 | 3.440 / 3.747 / 3.894 |
 | 16 | 32 | 3.880 / 4.220 / 4.447 | 6.265 / 6.710 / 6.914 | 6.395 / 6.853 / 7.095 |
 
-The previous same-message microbenchmark measures \(h\) signatures on one fixed message and verifies one effective pair using a prepared aggregate public key. Signature aggregation runs during its setup. Across the six signer counts its verification means were 0.608–0.613 ms, with P95 at 0.678–0.709 ms and P99 at 0.804–0.860 ms. The timings characterize different workloads, so the same-message cost applies only when signers share a message and the aggregate public key is available. [Same-message methods and results](bls_same_message_latency.md) · [Original same-message summary](../results/processed/bls_same_message_latency/summary.csv)
-
 ## Correctness and reproduction
 
 Three TRAIL benchmark tests, three same-message benchmark tests, and the 20 existing path tests passed in Release mode. The TRAIL tests confirmed \(2h\) pairs and byte-equivalent signatures at every hop count. The production uncached verifier rejected 30 cases that replaced one sender or receiver signature on the first, middle, or last hop with a valid signature over a mutated Statement. It also rejected five index reorders. The two-hop swap affects the origin, and longer fixtures swap two intermediate identities while preserving both endpoints. The one-hop certificate stores a single index.
@@ -41,4 +39,20 @@ cargo build --offline --release --features bls-hop-latency --bin bls_hop_latency
 taskset -c 2 target/release/bls_hop_latency --output-dir "$out/data"
 MPLCONFIGDIR="$out/cache" python3 experiments/plot_bls_hop_latency.py \
   --samples "$out/data/samples.csv" --output "$out/bls_hop_latency.pdf"
+```
+
+## Supplemental same-message benchmark
+
+The shared-message fixture uses BLS proof-of-possession validation during
+setup. It pre-aggregates keys and signatures, then verifies one effective
+key–message pair. The timer includes a fresh cryptographic check with
+signature subgroup validation. The archived `hops` field is the number of
+signers in this fixture. This measures a separate workload from the
+multi-message path verification above. [Samples](../results/processed/bls_same_message_latency/samples.csv) · [Summary](../results/processed/bls_same_message_latency/summary.csv)
+
+```bash
+out=$(mktemp -d /tmp/trail-bls-same-message.XXXXXX)
+cargo run --locked --release --bin bls_same_message_latency -- --output-dir "$out/data"
+python3 experiments/plot_bls_hop_latency.py --same-message \
+  --samples "$out/data/samples.csv" --output "$out/bls_same_message_latency.pdf"
 ```

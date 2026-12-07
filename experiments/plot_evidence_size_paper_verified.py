@@ -2,6 +2,7 @@
 """Render the two evidence-size paper figures from the verified CSV."""
 
 import argparse
+import csv
 from math import nan
 import sys
 from pathlib import Path
@@ -16,8 +17,6 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "analysis"))
 from plot_trail_relay_participation import configure_style
-
-from plot_evidence_size_comparison import read_rows
 
 FIGSIZE = (3.45, 2.55)
 HOPS = (1, 2, 4, 6, 8, 10)
@@ -38,6 +37,17 @@ PARTS = (
 )
 LEGEND = dict(frameon=True, framealpha=0.9, facecolor="white",
               edgecolor="#D0D0D0", borderpad=0.35, handletextpad=0.5)
+
+
+def read_rows(path):
+    rows = {}
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = (row["scheme"], row["evidence_stage"], row["profile"], row["hops"])
+            if key in rows:
+                raise ValueError(f"duplicate comparison rows in {path}")
+            rows[key] = row
+    return rows
 
 
 def get_row(rows, scheme, hops):

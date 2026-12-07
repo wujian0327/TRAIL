@@ -895,8 +895,8 @@ def main() -> None:
     print(f"organic baseline runs={len(organic_runs)}")
     print(f"reinvestment runs={len(reinvestment_audits)}")
     for path in outputs:
-        print(path.relative_to(ROOT))
-    print(report_path.relative_to(ROOT))
+        print(path)
+    print(report_path)
 
 
 if __name__ == "__main__":

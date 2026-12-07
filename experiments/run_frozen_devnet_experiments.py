@@ -22,6 +22,7 @@ from typing import Any
 
 from frozen_devnet_acceptance import artifact_checks, report, static_checks
 from run_frozen_devnet_smoke import (
+    DEFAULT_PACKAGE,
     collect_build_provenance,
     collect_geth_statuses,
     command_env,
@@ -33,7 +34,6 @@ from run_frozen_devnet_smoke import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PACKAGE = Path("/tmp/ethereum-package")
 VARIANTS = ("baseline", "pathobs", "fee_only", "bonus_only", "trail")
 
 

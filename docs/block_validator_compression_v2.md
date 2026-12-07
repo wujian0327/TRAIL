@@ -13,7 +13,7 @@
 
 ## 历史区块最优选择
 
-两个批次均来自 BA 路径档案。使用完整名册恢复有序全局索引，并重放每个归档区块。历史归档覆盖 12 与 100 验证者。256、1,000 验证者结果来自合成。 [归档清单](../results/processed/block_validator_compression_v2/archive_provenance.csv) · [原始数据口径](block_validator_compression.md#数据与可比性)
+归档样本来自 BA 拓扑的 120 次选择性扣留主批次运行和 12 次开发检查运行。编码器按完整名册恢复有序全局索引，并重放每个归档区块。区块等权统计，部分运行共享种子。归档样本覆盖 12 与 100 验证者。256 和 1,000 验证者的结果来自合成数据。 [归档清单](../results/processed/block_validator_compression_v2/archive_provenance.csv)
 
 | BA 验证者数 | 历史区块 | Adaptive 选择 | 平均节省 | 最小 | 最大 | 达到 25% |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: |
@@ -35,7 +35,7 @@
 
 在每种分布的九个参数点上，100 和 256 的三个分布均选 1B 全局，平均节省 **32.73%**。1,000 验证者低编号组全选 1B 全局，平均节省 **32.73%**。高编号 `K=64` 组全选字典，平均节省 **30.31%**。分散组有 4 个点选 4B 全局，5 个点选字典，平均节省 **21.44%**。例如分散组的 `N=100,h=4,K=400` 选 4B 全局，实际为 **6,605 B**，字典为 **9,009 B**。 [全部模式和统计](../results/processed/block_validator_compression_v2/adaptive_mode_selection.csv) · [逐块及合成数据](../results/processed/block_validator_compression_v2/block_compression.csv)
 
-Fig. A 的合成面板展示 1,000 验证者、`h=4`、`K=64` 且索引为 `936..999` 的对照。Fig. B 保留初代字典规模网格，并在历史面板加入 Global 1/4/8B。 [Fig. A](../figures/trail_evidence/block_validator_compression_v2/fig_a_path_evidence_storage.pdf) · [Fig. B](../figures/trail_evidence/block_validator_compression_v2/fig_b_savings_vs_unique_validators.pdf)
+合成图使用 1,000 验证者、`h=4`、`K=64` 和索引 `936..999`。节省率图展示不同字典规模下的合成结果，以及归档区块的 Global 1/4/8B 结果。下方命令生成两张图。
 
 ## 验证与复现
 

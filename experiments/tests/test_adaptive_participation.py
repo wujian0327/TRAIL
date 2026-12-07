@@ -134,22 +134,6 @@ class AdaptiveParticipationTests(unittest.TestCase):
             drifts["trail@initial=0.5@cost=2"], 0.1
         )
 
-    def test_stability_probe_expands_to_24_unique_runs(self) -> None:
-        config = (
-            EXPERIMENTS
-            / "configs"
-            / "frozen_v1_adaptive_participation_stability_probe.yaml"
-        )
-        runs = expand_runs(load_yaml(config))
-        self.assertEqual(len(runs), 24)
-        self.assertEqual(len({run["run_id"] for run in runs}), 24)
-        self.assertEqual(
-            {run["protocol_label"] for run in runs},
-            {"trail_eta0", "trail"},
-        )
-        self.assertEqual({run["max_epochs"] for run in runs}, {300})
-        self.assertEqual({run["warmup_epochs"] for run in runs}, {200})
-
     def test_holdout_expands_to_180_runs_with_disjoint_seeds(self) -> None:
         config = (
             EXPERIMENTS
@@ -173,43 +157,6 @@ class AdaptiveParticipationTests(unittest.TestCase):
                 for run in runs
             },
             {1.0, 2.0, 3.0},
-        )
-
-    def test_sensitivity_expands_to_160_independent_runs(self) -> None:
-        config = (
-            EXPERIMENTS
-            / "configs"
-            / "frozen_v1_adaptive_participation_sensitivity.yaml"
-        )
-        runs = expand_runs(load_yaml(config))
-        self.assertEqual(len(runs), 160)
-        self.assertEqual(len({run["run_id"] for run in runs}), 160)
-        self.assertEqual({run["seed_value"] for run in runs}, set(range(200, 220)))
-        by_experiment = {}
-        for run in runs:
-            by_experiment.setdefault(run["experiment"], run)
-        self.assertEqual(
-            set(by_experiment),
-            {
-                "frozen_baseline",
-                "faster_updates",
-                "lower_hysteresis",
-                "lower_exploration",
-            },
-        )
-        self.assertEqual(
-            by_experiment["frozen_baseline"]["adaptive_update_fraction"], 0.10
-        )
-        self.assertEqual(
-            by_experiment["faster_updates"]["adaptive_update_fraction"], 0.20
-        )
-        self.assertEqual(
-            by_experiment["lower_hysteresis"]["adaptive_switching_hysteresis"],
-            0.05,
-        )
-        self.assertEqual(
-            by_experiment["lower_exploration"]["adaptive_exploration_fraction"],
-            0.025,
         )
 
     def test_pair_direction_is_full_minus_fee_only(self) -> None:

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Run paired TRAIL Devnet wire or metadata-cache pilots at a fixed load."""
+"""Reproduce the paired real-client Devnet evaluation."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
-import subprocess
-import sys
 
-import run_r1_1_path_performance as pilot
-from report_r1_1_path_performance import extract_metrics, histogram_quantiles, write_csv
+import run_frozen_devnet_experiments as devnet
+from devnet_metrics import extract_metrics, histogram_quantiles, write_csv
+from devnet_trials import run_trial_matrix
+from run_frozen_devnet_smoke import DEFAULT_PACKAGE
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = "trail_compact_metadata_64txslot_20261123"
+SUITE = "trail_paper_devnet_128"
 METRICS = {
     f"sidecar_{direction}_{field}": f"trail_tx_metadata_wire_{direction}_{field}"
     for direction in ("sent", "received")
@@ -29,7 +29,7 @@ def collect_metrics(summary, collect_formal_prometheus):
             def samples(at):
                 return {
                     item["metric"]["instance"]: int(float(item["value"][1]))
-                    for item in pilot.devnet.prometheus_query(result["endpoint"], metric, at)
+                    for item in devnet.prometheus_query(result["endpoint"], metric, at)
                 }
 
             before = samples(result["start_unix"])
@@ -60,7 +60,7 @@ def collect_cache_metrics(summary, result):
         ("geth_heap_used_bytes_per_node", "system_memory_used"),
     ):
         try:
-            samples = pilot.devnet.prometheus_query(endpoint, metric, end)
+            samples = devnet.prometheus_query(endpoint, metric, end)
             if len(samples) != nodes:
                 raise ValueError(f"{metric}: {len(samples)}/{nodes} nodes")
             result[name] = sum(float(sample["value"][1]) for sample in samples) / nodes
@@ -75,7 +75,7 @@ def collect_cache_metrics(summary, result):
             def snapshot(at):
                 return {
                     tuple(sorted(sample["metric"].items())): float(sample["value"][1])
-                    for sample in pilot.devnet.prometheus_query(endpoint, metric, at)
+                    for sample in devnet.prometheus_query(endpoint, metric, at)
                 }
 
             before, after = snapshot(start), snapshot(end)
@@ -110,7 +110,7 @@ def client_network_rates(path, window, nodes):
         def counters(sample):
             return {
                 item["TrailService"]: [
-                    pilot.devnet.parse_bytes(value) for value in item["NetIO"].split("/")
+                    devnet.parse_bytes(value) for value in item["NetIO"].split("/")
                 ]
                 for item in sample["docker"] if item.get("TrailKind") == kind
             }
@@ -128,7 +128,7 @@ def client_network_rates(path, window, nodes):
             for item in sample["docker"]:
                 if item.get("TrailKind") == kind:
                     service = item["TrailService"]
-                    memory = pilot.devnet.parse_bytes(item["MemUsage"].split("/")[0])
+                    memory = devnet.parse_bytes(item["MemUsage"].split("/")[0])
                     peaks[service] = max(peaks.get(service, 0), memory)
         rates[f"{label}_peak_memory_mib_per_node"] = sum(peaks.values()) / nodes / 2**20
     return rates
@@ -197,14 +197,12 @@ def summarize(raw_root):
 
 def run_trial(args):
     raw = ROOT / "results/raw" / f"{args.suite}_{args.mode}"
-    raw.mkdir(parents=True, exist_ok=True)
     config_path = raw / "config.json"
     if not args.dry_run and (raw / "manifest.json").exists():
         raise RuntimeError(f"{raw} is already populated; choose another suite name")
     config = {
         "suite": raw.name,
         "metadata_mode": args.mode,
-        "trace_beacon_gossip": args.trace_beacon_gossip,
         "certificate_scheme": "per_path_v1",
         "verifier": "independent_paths_with_validated_registry_cache",
         "nodes": [8],
@@ -226,104 +224,73 @@ def run_trial(args):
         "randomize_order": False,
         "geth_image": args.geth_image,
         "lighthouse_image": args.lighthouse_image,
-        "smoke_first": False,
         "stop_owned_engine_on_exit": True,
         "raw_tx_target_bytes": 540,
         "report_script": str(Path(__file__).resolve()),
     }
-    config_path.write_text(json.dumps(config, indent=2) + "\n")
-
-    class MetadataPilotSpec(pilot.SizedPilotSpec):
+    class PaperRunSpec(devnet.RunSpec):
         @property
         def enclave(self):
             return f"trail-sidecar-{args.mode}-n{self.nodes}-l{self.load_tx_per_slot}-s{self.seed}"
 
-    run = pilot.devnet.run
+    if args.dry_run:
+        return run_trial_matrix(config, args.package, PaperRunSpec, dry_run=True)
 
-    def run_with_receipt_cutoff(command, *, check=True):
+    raw.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(config, indent=2) + "\n")
+    run = devnet.run
+    generate = devnet.generate_args
+    collect = devnet.collect_formal_prometheus
+
+    def run_with_paper_workload(command, *, check=True):
         if command[1:3] == ["experiments/trail_devnet_runner.py", "run"]:
             command = [
-                *command, "--warmup-tx-count", "256", "--receipt-observation-seconds", "30",
+                *command, "--raw-tx-target-bytes", str(config["raw_tx_target_bytes"]),
+                "--warmup-tx-count", "256", "--receipt-observation-seconds", "30",
             ]
         return run(command, check=check)
 
-    generate = pilot.devnet.generate_args
-
     def generate_mode(spec, public, private, output):
         generate(spec, public, private, output)
-        if args.trace_beacon_gossip:
-            text = output.read_text()
-            marker = "    cl_extra_env_vars:\n"
-            if marker not in text:
-                text = text.replace("    cl_image: trail/lighthouse:dev\n",
-                                    "    cl_image: trail/lighthouse:dev\n" + marker)
-            if text.count(marker) != 1:
-                raise RuntimeError("missing unique Lighthouse configuration stanza")
-            log_filter = "warn,libp2p_gossipsub::behaviour=debug,libp2p_gossipsub::handler=debug"
-            output.write_text(text.replace(marker, marker + f'      RUST_LOG: "{log_filter}"\n'))
         if spec.variant == "baseline":
             return
         text = output.read_text()
         marker = "    el_extra_env_vars:\n"
         if text.count(marker) != 1:
             raise RuntimeError("missing unique Geth configuration stanza")
-        wire = int(args.mode != "json")
-        cache = int(args.mode == "cache-snappy")
         settings = (
-            f'      TRAIL_COMPACT_TX_METADATA: "{wire}"\n'
-            f'      TRAIL_COMPRESS_TX_METADATA_CACHE: "{cache}"\n'
+            '      TRAIL_COMPACT_TX_METADATA: "1"\n'
+            '      TRAIL_COMPRESS_TX_METADATA_CACHE: "0"\n'
         )
         output.write_text(text.replace(marker, marker + settings))
 
-    collect = pilot.devnet.collect_formal_prometheus
-
     def collect_trial_metrics(summary):
         result = collect_metrics(summary, collect)
-        if args.mode.startswith("cache-") or args.mode == "pos-traffic":
-            collect_cache_metrics(summary, result)
+        collect_cache_metrics(summary, result)
         return result
 
-    pilot.devnet.collect_formal_prometheus = collect_trial_metrics
-    if args.trace_beacon_gossip:
-        save_logs = pilot.save_client_logs
-
-        def save_gossip_logs(folder):
-            save_logs(folder)
-            path = folder / "resources.jsonl"
-            if not path.exists() or not path.stat().st_size:
-                return
-            with path.open() as source:
-                containers = json.loads(next(source))["client_containers"]
-            for container, service in containers.items():
-                if service.startswith("cl-"):
-                    source = f"{container}:/data/lighthouse/beacon-data/beacon/logs/libp2p.log"
-                    target = folder / "client_logs" / f"{service}.libp2p.log"
-                    subprocess.run(["docker", "cp", source, str(target)], check=True)
-
-        pilot.save_client_logs = save_gossip_logs
-    pilot.devnet.generate_args = generate_mode
-    pilot.devnet.run = run_with_receipt_cutoff
-    pilot.SizedPilotSpec = MetadataPilotSpec
-    sys.argv[1:] = ["--config", str(config_path), "--package", str(args.package)]
-    if args.dry_run:
-        sys.argv.append("--dry-run")
-    return pilot.main()
+    devnet.run = run_with_paper_workload
+    devnet.generate_args = generate_mode
+    devnet.collect_formal_prometheus = collect_trial_metrics
+    try:
+        return run_trial_matrix(config, args.package, PaperRunSpec, dry_run=False)
+    finally:
+        devnet.run = run
+        devnet.generate_args = generate
+        devnet.collect_formal_prometheus = collect
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--mode", choices=("json", "compact", "cache-plain", "cache-snappy", "pos-traffic"))
-    mode.add_argument("--compare", action="store_true")
+    mode.add_argument("--mode", choices=("cache-plain", "pos-traffic"))
     mode.add_argument("--compare-cache", action="store_true")
     mode.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--suite", default=SUITE)
-    parser.add_argument("--tx-per-slot", type=int, default=64)
-    parser.add_argument("--trace-beacon-gossip", action="store_true",
-                        help="archive Lighthouse gossipsub traces before removing the enclave")
-    parser.add_argument("--package", type=Path, default=Path("/home/wujian/ethereum-package"))
-    parser.add_argument("--geth-image", default="trail/geth:compact-metadata-20261123")
-    parser.add_argument("--lighthouse-image", default="trail/lighthouse:u8-txref-64txslot-20261123")
+    parser.add_argument("--tx-per-slot", type=int, default=128)
+    parser.add_argument("--package", type=Path, default=DEFAULT_PACKAGE)
+    parser.add_argument("--geth-image", default="trail/geth:dev")
+    parser.add_argument("--lighthouse-image", default="trail/lighthouse:dev")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.tx_per_slot < 1:
@@ -331,10 +298,8 @@ def main():
     if args.root:
         summarize(args.root)
         return 0
-    if args.compare or args.compare_cache:
-        modes = ("cache-plain", "cache-snappy") if args.compare_cache else ("json", "compact")
-        if args.compare_cache and (ROOT / "results/raw" / f"{args.suite}_pos-traffic/manifest.json").exists():
-            modes = ("pos-traffic", *modes)
+    if args.compare_cache:
+        modes = ("pos-traffic", "cache-plain")
         rows = [summarize(ROOT / "results/raw" / f"{args.suite}_{mode}")
                 for mode in modes]
         if all("summary" in row for row in rows):
@@ -351,7 +316,7 @@ def main():
         output = ROOT / "results/processed" / args.suite
         output.mkdir(parents=True, exist_ok=True)
         write_csv(output / "comparison.csv", rows)
-        if args.compare_cache and all("summary" in row for row in rows):
+        if all("summary" in row for row in rows):
             traffic = []
             for row, summary in zip(rows, summaries):
                 prom = summary["formal_experiment"]["prometheus"]

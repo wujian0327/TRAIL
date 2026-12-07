@@ -490,7 +490,7 @@ def append_failed_log(statuses: List[Dict[str, Any]]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="experiments/configs/main.yaml")
+    parser.add_argument("--config", default="experiments/configs/frozen_v1_smoke.yaml")
     parser.add_argument("--only", action="append", help="Run only this experiment group")
     parser.add_argument("--protocol", action="append", help="Run only this protocol/protocol label")
     parser.add_argument("--seed-index", action="append", type=int, help="Run only this zero-based seed index")

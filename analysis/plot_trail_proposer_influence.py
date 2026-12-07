@@ -217,13 +217,11 @@ def configure_style() -> None:
     )
 
 
-def plot_bound_facets(figure, cell, points: list[Point], *, title: str | None = None,
+def plot_bound_facets(figure, cell, points: list[Point], *,
                       xlabel: str = "Coalition Stake (%)") -> None:
     """Draw the three separate analytical bounds with a common axis scale."""
     frame = figure.add_subplot(cell, frameon=False)
     frame.set_axis_off()
-    if title is not None:
-        frame.set_title(title, loc="left", fontsize=9.0, fontweight="semibold", pad=7)
     frame.text(0.5, -0.22, xlabel, ha="center", va="top",
                transform=frame.transAxes, fontsize=8.4)
     frame.text(-0.15, 0.5, "Proposer Weight Share (%)", ha="center", va="center",

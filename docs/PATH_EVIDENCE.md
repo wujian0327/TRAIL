@@ -1,6 +1,6 @@
 # TRAIL Path Evidence
 
-This document describes the revised path evidence implemented for TRAIL.
+This document describes path evidence in the Rust simulator.
 
 ## In-Flight Representation
 
@@ -48,7 +48,7 @@ Both endpoints sign the same edge statement. An `m`-hop path therefore produces
 - `chain_id`: the chain ID bound into the signed path statements;
 - `epoch`: the evidence epoch bound into the signed path statements;
 - `signature`: one BLS aggregate signature over all sender and receiver proofs;
-- `paths`: the non-proposer validator sequence.
+- `paths`: the ordered global `u64` validator indices, excluding the proposer.
 
 The proposer identity is taken from the block header and is not repeated in the
 path record. Verifiers reconstruct the full path by appending the block miner.

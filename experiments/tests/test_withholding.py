@@ -1,8 +1,7 @@
+import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
-import types
 import unittest
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -29,22 +28,17 @@ class WithholdingTests(unittest.TestCase):
                 self.assertNotIn('--coalition-path-selection',cli)
 
     def test_existing_configuration_expansion_and_commands_remain_identical(self):
-        old=types.ModuleType('old_run_experiments')
-        old.__file__=str(ROOT/'experiments/run_experiments.py')
-        code=subprocess.run(['git','show','c08591b:experiments/run_experiments.py'],cwd=ROOT,
-                            capture_output=True,text=True,check=True).stdout
-        exec(compile(code,old.__file__,'exec'),old.__dict__)
-        checked=0
-        for path in sorted((ROOT/'experiments/configs').glob('*.yaml')):
-            if path.name.startswith('trail_withholding_'):continue
-            spec=load_yaml(path)
-            if not isinstance(spec,dict) or 'experiments' not in spec:continue
-            a=old.expand_runs(spec);b=expand_runs(spec)
-            self.assertEqual(a,b,path.name)
-            self.assertEqual([old.command_for_run('trail',r) for r in a],
-                             [command_for_run('trail',r) for r in b],path.name)
-            checked+=1
-        self.assertGreater(checked,40)
+        fixture = ROOT / 'experiments/golden/pre_withholding_runs.json'
+        expected = json.loads(fixture.read_text())['configurations']
+        self.assertTrue(expected)
+        for name, digest in expected.items():
+            with self.subTest(config=name):
+                spec = load_yaml(ROOT / 'experiments/configs' / name)
+                runs = expand_runs(spec)
+                commands = [command_for_run('trail', run) for run in runs]
+                payload = json.dumps([runs, commands], sort_keys=True, separators=(',', ':'))
+                portable = payload.replace(str(ROOT) + '/', '')
+                self.assertEqual(hashlib.sha256(portable.encode()).hexdigest(), digest)
 
     def test_confidence_intervals_are_paired_student_t(self):
         mean,half=interval([1.,2.,3.])
