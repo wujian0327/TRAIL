@@ -1,7 +1,7 @@
 use crate::blockchain::block::Block;
 use crate::blockchain::Blockchain;
 use crate::consensus::trail::TrailConfig;
-use crate::consensus::ConsensusType;
+use crate::consensus::{ConsensusType, ValidatorRegistry, ValidatorRegistryError};
 use crate::metrics::FloodingAuditState;
 use crate::network::graph::TopologyType;
 use crate::network::message::Message;
@@ -25,9 +25,11 @@ use std::{fmt, fmt::Display};
 use tokio::sync::mpsc::Sender;
 use tokio::time;
 
+pub mod coalition;
 pub mod graph;
 pub mod message;
 pub mod node;
+pub mod withholding;
 pub mod world_state;
 
 #[derive(ValueEnum, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub enum AttackMode {
     MaxScore,
     PathPadding,
     Flooding,
+    SelectiveWithholding,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +131,7 @@ impl Display for AttackMode {
             AttackMode::MaxScore => write!(f, "max-score"),
             AttackMode::PathPadding => write!(f, "path-padding"),
             AttackMode::Flooding => write!(f, "flooding"),
+            AttackMode::SelectiveWithholding => write!(f, "selective-withholding"),
         }
     }
 }
@@ -196,6 +200,10 @@ pub struct SimulationConfig {
     pub topology: TopologyType,
     pub gini: f64,
     pub transaction_fee: f64,
+    #[serde(default)]
+    pub irrecoverable_cost: Option<f64>,
+    #[serde(default)]
+    pub initial_liquid_balance: Option<f64>,
     pub graph_seed: u64,
     pub wallet_seed: u64,
     pub workload_seed: u64,
@@ -232,10 +240,102 @@ pub struct SimulationConfig {
     pub attack_mode: AttackMode,
     pub padding_identities: u32,
     pub attack_tx_rate_multiplier: f64,
+    #[serde(default)]
+    pub coalition_path_selection: coalition::CoalitionPathSelection,
+    #[serde(default = "default_candidate_window_ms")]
+    pub coalition_candidate_window_ms: u64,
+    #[serde(default = "default_coalition_attack_start")]
+    pub coalition_attack_start_epoch: u64,
+    #[serde(default = "default_coalition_attack_end")]
+    pub coalition_attack_end_epoch: u64,
+    #[serde(default)]
+    pub withholding_probability: f64,
+    #[serde(default = "default_coalition_attack_start")]
+    pub withholding_start_epoch: u64,
+    #[serde(default = "default_coalition_attack_end")]
+    pub withholding_end_epoch: u64,
+    #[serde(default = "withholding::default_forwarding_cost")]
+    pub withholding_forwarding_cost: f64,
+    #[serde(default = "withholding::default_node_workers")]
+    pub withholding_node_workers: usize,
+}
+
+fn default_candidate_window_ms() -> u64 {
+    1000
+}
+fn default_coalition_attack_start() -> u64 {
+    10
+}
+fn default_coalition_attack_end() -> u64 {
+    50
 }
 
 impl SimulationConfig {
+    pub fn effective_irrecoverable_cost(&self) -> f64 {
+        self.irrecoverable_cost.unwrap_or(self.transaction_fee)
+    }
+
     pub fn resolved(mut self) -> Self {
+        if self.attack_mode == AttackMode::SelectiveWithholding {
+            assert!(
+                self.withholding_node_workers >= 2,
+                "withholding runs require parallel node workers"
+            );
+            assert!(self.consensus == ConsensusType::Trail);
+            assert!(
+                self.trail_config.reward_policy == crate::consensus::trail::RewardPolicy::Trail
+            );
+            assert!(self.coalition_path_selection == coalition::CoalitionPathSelection::Off);
+            assert!(self.relay_profile == RelayProfile::Active && !self.adaptive_relay.enabled);
+            assert!(self.sybil_node_num == 0 && self.effective_unstable_node_num() == 0);
+            assert!(self.focal_relayer_count == 0 && self.lazy_fraction == 0.0);
+            assert!(
+                self.reward_reinvestment_rate == 0.0 && self.outage_validator_ids.trim().is_empty()
+            );
+            assert!(self.wallet_seed != 0 && self.max_epochs > 0);
+            assert!((0.0..=1.0).contains(&self.withholding_probability));
+            assert!(self.withholding_start_epoch < self.withholding_end_epoch);
+            assert!(
+                self.withholding_forwarding_cost.is_finite()
+                    && self.withholding_forwarding_cost >= 0.0
+            );
+        }
+        if self.coalition_path_selection != coalition::CoalitionPathSelection::Off {
+            assert!(
+                self.consensus == ConsensusType::Trail,
+                "coalition path selection requires TRAIL"
+            );
+            assert!(
+                self.trail_config.reward_policy == crate::consensus::trail::RewardPolicy::Trail,
+                "coalition path selection uses the original TRAIL reward policy"
+            );
+            assert!(
+                self.attack_mode == AttackMode::None,
+                "coalition path selection cannot be combined with other attacks"
+            );
+            assert!(
+                self.sybil_node_num == 0
+                    && self.effective_unstable_node_num() == 0
+                    && !self.adaptive_relay.enabled
+                    && self.outage_validator_ids.trim().is_empty(),
+                "coalition path selection requires ordinary online validators"
+            );
+            assert!(
+                self.coalition_candidate_window_ms > 0
+                    && self.coalition_attack_start_epoch < self.coalition_attack_end_epoch,
+                "coalition collection window and attack interval must be positive"
+            );
+        }
+        assert!(self.transaction_fee.is_finite() && self.transaction_fee >= 0.0);
+        for value in [self.irrecoverable_cost, self.initial_liquid_balance]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "transaction cost and initial liquid balance must be finite and nonnegative"
+            );
+        }
         if self.run_id.trim().is_empty() {
             self.run_id = format!("run-{}", crate::tools::get_timestamp());
         }
@@ -253,9 +353,7 @@ impl SimulationConfig {
         {
             self.validator_scale_capacity_penalty = 0.0;
         }
-        if self.trail_scale_capacity_bonus < 0.0
-            || !self.trail_scale_capacity_bonus.is_finite()
-        {
+        if self.trail_scale_capacity_bonus < 0.0 || !self.trail_scale_capacity_bonus.is_finite() {
             self.trail_scale_capacity_bonus = 0.0;
         }
         if self.validator_scale_latency_penalty < 0.0
@@ -268,9 +366,7 @@ impl SimulationConfig {
         {
             self.trail_scale_latency_reduction = 0.0;
         }
-        if self.trail_latency_reduction_s < 0.0
-            || !self.trail_latency_reduction_s.is_finite()
-        {
+        if self.trail_latency_reduction_s < 0.0 || !self.trail_latency_reduction_s.is_finite() {
             self.trail_latency_reduction_s = 0.0;
         }
         self.unstable_fraction = self.unstable_fraction.clamp(0.0, 1.0);
@@ -324,6 +420,27 @@ struct RunConfigFile {
     config: SimulationConfig,
 }
 
+fn write_validator_indices(directory: &std::path::Path, registry: &ValidatorRegistry) {
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        index: u64,
+        address: &'a str,
+        bls_public_key: String,
+    }
+
+    let entries: Vec<_> = registry
+        .entries()
+        .map(|(index, address, key)| Entry {
+            index,
+            address,
+            bls_public_key: hex::encode(key.to_bytes()),
+        })
+        .collect();
+    let file = std::fs::File::create(directory.join("validator_indices.json"))
+        .expect("create validator index manifest");
+    serde_json::to_writer_pretty(file, &entries).expect("write validator index manifest");
+}
+
 pub async fn start_network(config: SimulationConfig) {
     let config = config.resolved();
     let output_dir = PathBuf::from(&config.output_dir);
@@ -342,6 +459,11 @@ pub async fn start_network(config: SimulationConfig) {
     let run_config_path = output_dir.join("run_config.json");
     if let Ok(json) = serde_json::to_string_pretty(&run_config) {
         let _ = std::fs::write(&run_config_path, json);
+    }
+
+    if config.attack_mode == AttackMode::SelectiveWithholding {
+        withholding::run(&config).await;
+        return;
     }
 
     let node_num = config.node_num;
@@ -384,8 +506,104 @@ pub async fn start_network(config: SimulationConfig) {
     let bc = Blockchain::new(genesis_block.clone());
     info!("Generate genesis block");
 
+    let (world_sender, world_receiver) = tokio::sync::mpsc::channel(4096);
+
+    //3. nodes
+    let total_nodes = node_num + sybil_node_num + unstable_node_num;
+
+    // Generate stake distribution based on gini with wallet_seed for shuffling
+    let stake_values = if gini > 0.0 {
+        generate_stake_by_gini(total_nodes, gini, wallet_seed)
+    } else {
+        // Default: equal stakes
+        vec![1.0; total_nodes as usize]
+    };
+
+    let mut nodes: Vec<Node> = (0..total_nodes)
+        .map(|i| {
+            let hash_power = stake_values.get(i as usize).cloned().unwrap_or(1.0);
+            if i < node_num {
+                // Honest nodes
+                let mut node = Node::new(
+                    i,
+                    0,
+                    0,
+                    bc.clone(),
+                    world_sender.clone(),
+                    max_tx_per_block,
+                    consensus,
+                    wallet_seed,
+                );
+                node.set_failure_seed(config.failure_seed);
+                node.set_transaction_fee(transaction_fee);
+                node.set_irrecoverable_cost(config.irrecoverable_cost);
+                node.set_initial_liquid_balance(config.initial_liquid_balance);
+                node.set_hash_power(hash_power);
+                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
+                node.simple_print();
+                node
+            } else if i < node_num + sybil_node_num {
+                // Malicious nodes with sybil
+                let mut node = Node::new_with_sybil_nodes(
+                    i,
+                    0,
+                    0,
+                    bc.clone(),
+                    world_sender.clone(),
+                    fake_node_num as i32,
+                    max_tx_per_block,
+                    consensus,
+                    wallet_seed,
+                );
+                node.set_failure_seed(config.failure_seed);
+                node.set_transaction_fee(transaction_fee);
+                node.set_irrecoverable_cost(config.irrecoverable_cost);
+                node.set_initial_liquid_balance(config.initial_liquid_balance);
+                node.set_hash_power(hash_power);
+                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
+                node.simple_print();
+                node
+            } else {
+                // Unstable nodes
+                let mut node = Node::new(
+                    i,
+                    0,
+                    0,
+                    bc.clone(),
+                    world_sender.clone(),
+                    max_tx_per_block,
+                    consensus,
+                    wallet_seed,
+                );
+                node.set_failure_seed(config.failure_seed);
+                node.set_node_type(NodeType::Unstable);
+                node.set_offline_probability(offline_probability);
+                node.set_transaction_fee(transaction_fee);
+                node.set_irrecoverable_cost(config.irrecoverable_cost);
+                node.set_initial_liquid_balance(config.initial_liquid_balance);
+                node.set_hash_power(hash_power);
+                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
+                node.simple_print();
+                node
+            }
+        })
+        .collect();
+
+    let registry = Arc::new(
+        network_validator_registry(nodes.iter()).expect("invalid simulator validator roster"),
+    );
+    write_validator_indices(&output_dir, &registry);
+    let bc = bc.with_validator_registry(registry);
+    for node in &mut nodes {
+        node.set_initial_blockchain(&bc);
+    }
+    let mut node_map: HashMap<String, Node> = nodes
+        .into_iter()
+        .map(|node| (node.get_address(), node))
+        .collect();
+
     //2. world state
-    let (mut world, world_sender, world_receiver) = WorldState::new(
+    let mut world = WorldState::new(
         genesis_block,
         consensus,
         bc.clone(),
@@ -413,81 +631,6 @@ pub async fn start_network(config: SimulationConfig) {
     );
     let logical_slot_counter = world.logical_slot_counter.clone();
     info!("Generate world state");
-
-    //3. nodes
-    let total_nodes = node_num + sybil_node_num + unstable_node_num;
-
-    // Generate stake distribution based on gini with wallet_seed for shuffling
-    let stake_values = if gini > 0.0 {
-        generate_stake_by_gini(total_nodes, gini, wallet_seed)
-    } else {
-        // Default: equal stakes
-        vec![1.0; total_nodes as usize]
-    };
-
-    let mut node_map: HashMap<String, Node> = (0..total_nodes)
-        .map(|i| {
-            let hash_power = stake_values.get(i as usize).cloned().unwrap_or(1.0);
-            if i < node_num {
-                // Honest nodes
-                let mut node = Node::new(
-                    i,
-                    0,
-                    0,
-                    bc.clone(),
-                    world_sender.clone(),
-                    max_tx_per_block,
-                    consensus,
-                    wallet_seed,
-                );
-                node.set_failure_seed(config.failure_seed);
-                node.set_transaction_fee(transaction_fee);
-                node.set_hash_power(hash_power);
-                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
-                node.simple_print();
-                (node.get_address(), node)
-            } else if i < node_num + sybil_node_num {
-                // Malicious nodes with sybil
-                let mut node = Node::new_with_sybil_nodes(
-                    i,
-                    0,
-                    0,
-                    bc.clone(),
-                    world_sender.clone(),
-                    fake_node_num as i32,
-                    max_tx_per_block,
-                    consensus,
-                    wallet_seed,
-                );
-                node.set_failure_seed(config.failure_seed);
-                node.set_transaction_fee(transaction_fee);
-                node.set_hash_power(hash_power);
-                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
-                node.simple_print();
-                (node.get_address(), node)
-            } else {
-                // Unstable nodes
-                let mut node = Node::new(
-                    i,
-                    0,
-                    0,
-                    bc.clone(),
-                    world_sender.clone(),
-                    max_tx_per_block,
-                    consensus,
-                    wallet_seed,
-                );
-                node.set_failure_seed(config.failure_seed);
-                node.set_node_type(NodeType::Unstable);
-                node.set_offline_probability(offline_probability);
-                node.set_transaction_fee(transaction_fee);
-                node.set_hash_power(hash_power);
-                node.set_relay_profile(node_relay_profile(initial_relay_profile, i));
-                node.simple_print();
-                (node.get_address(), node)
-            }
-        })
-        .collect();
 
     let nodes_sender: HashMap<String, Sender<Message>> = node_map
         .iter()
@@ -694,7 +837,12 @@ pub async fn start_network(config: SimulationConfig) {
                 .insert(sybil.get_address(), sybil.relay_profile.to_string());
         }
     }
-    let node_betweenness = approximate_betweenness(&graph);
+    let node_betweenness =
+        if config.coalition_path_selection != coalition::CoalitionPathSelection::Off {
+            coalition::betweenness(&graph)
+        } else {
+            approximate_betweenness(&graph)
+        };
     let mut adversarial_nodes = select_adversarial_nodes(
         &stake_map_from_nodes(&node_map, &stake_values),
         &node_degrees,
@@ -715,9 +863,53 @@ pub async fn start_network(config: SimulationConfig) {
         }
     }
     world.adversarial_nodes = adversarial_nodes.clone();
+    let mut coalition_slot_requests = None;
+    if config.coalition_path_selection != coalition::CoalitionPathSelection::Off {
+        let mut experiment = coalition::CoalitionExperiment::new(
+            &output_dir,
+            config.coalition_path_selection,
+            config.scaled_duration(Duration::from_millis(config.coalition_candidate_window_ms)),
+            config.coalition_attack_start_epoch,
+            config.coalition_attack_end_epoch,
+        );
+        experiment.max_hops = config
+            .trail_config
+            .max_path_hops
+            .min(config.trail_config.evidence_work_limit / 2);
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        experiment.workload_sender = Some(sender);
+        coalition_slot_requests = Some(receiver);
+        let initial_stakes: std::collections::BTreeMap<_, _> =
+            stake_map_from_nodes(&node_map, &stake_values)
+                .into_iter()
+                .collect();
+        std::fs::write(
+            output_dir.join("initial_stakes.json"),
+            serde_json::to_vec_pretty(&initial_stakes).unwrap(),
+        )
+        .unwrap();
+        for (address, node) in node_map.iter_mut() {
+            let pool = Arc::new(tokio::sync::Mutex::new(coalition::CandidateWindow {
+                arrival_log: Some(experiment.arrival_log.clone()),
+                ..coalition::CandidateWindow::default()
+            }));
+            node.coalition_candidates = Some(pool.clone());
+            experiment.pools.insert(address.clone(), pool);
+            if adversarial_nodes.contains(address) {
+                node.coalition_payments = Some(experiment.payments.clone());
+            }
+        }
+        world.coalition_experiment = Some(experiment);
+    }
     world.node_degrees = node_degrees.clone();
     world.node_betweenness = node_betweenness.clone();
     world.configure_adaptive_relay(config.adaptive_relay.clone(), config.failure_seed);
+    if let Some(balance) = config.initial_liquid_balance {
+        let mut balances = world.account_balances.write().await;
+        for address in world.nodes_index.keys() {
+            balances.insert(address.clone(), balance);
+        }
+    }
     info!(
         "Selected {} adversarial validators with target stake fraction {:.3}",
         adversarial_nodes.len(),
@@ -818,10 +1010,12 @@ pub async fn start_network(config: SimulationConfig) {
         fee_spent,
         flooding_audit,
         transaction_fee,
+        config.effective_irrecoverable_cost(),
         adversarial_nodes.clone(),
         config.attack_mode,
         config.attack_tx_rate_multiplier,
     );
+    tg.slot_requests = coalition_slot_requests;
 
     let t = tokio::spawn(async move {
         info!(
@@ -843,6 +1037,14 @@ pub async fn start_network(config: SimulationConfig) {
     tasks.push(t);
 
     let _ = join_all(tasks).await;
+}
+
+fn network_validator_registry<'a>(
+    nodes: impl IntoIterator<Item = &'a Node>,
+) -> Result<ValidatorRegistry, ValidatorRegistryError> {
+    ValidatorRegistry::from_wallets(nodes.into_iter().flat_map(|node| {
+        std::iter::once(&node.wallet).chain(node.sybil_nodes.iter().map(|sybil| &sybil.wallet))
+    }))
 }
 
 fn effective_max_tx_per_block(config: &SimulationConfig) -> usize {
@@ -884,9 +1086,11 @@ struct TransactionGenerator {
     fee_spent: Arc<Mutex<HashMap<String, f64>>>,
     flooding_audit: Arc<Mutex<FloodingAuditState>>,
     transaction_fee: f64,
+    irrecoverable_cost: f64,
     adversarial_nodes: HashSet<String>,
     attack_mode: AttackMode,
     attack_tx_rate_multiplier: f64,
+    slot_requests: Option<tokio::sync::mpsc::Receiver<coalition::SlotWorkloadRequest>>,
 }
 
 impl TransactionGenerator {
@@ -903,6 +1107,7 @@ impl TransactionGenerator {
         fee_spent: Arc<Mutex<HashMap<String, f64>>>,
         flooding_audit: Arc<Mutex<FloodingAuditState>>,
         transaction_fee: f64,
+        irrecoverable_cost: f64,
         adversarial_nodes: HashSet<String>,
         attack_mode: AttackMode,
         attack_tx_rate_multiplier: f64,
@@ -923,61 +1128,109 @@ impl TransactionGenerator {
             fee_spent,
             flooding_audit,
             transaction_fee,
+            irrecoverable_cost,
             adversarial_nodes,
             attack_mode,
             attack_tx_rate_multiplier,
+            slot_requests: None,
         }
     }
 
     async fn run(&mut self) {
+        if let Some(mut requests) = self.slot_requests.take() {
+            while let Some(request) = requests.recv().await {
+                assert_eq!(
+                    self.last_logical_slot + 1,
+                    request.logical_slot,
+                    "opt-in slot workloads must be generated exactly once in order"
+                );
+                let (mut batch, completions) =
+                    self.generate_through_slot(request.logical_slot, true).await;
+                for completion in join_all(completions).await {
+                    if matches!(completion, Ok(true)) {
+                        batch.generated += 1;
+                    }
+                }
+                batch.rejected = batch.sampled - batch.generated;
+                let _ = request.reply.send(batch);
+            }
+            return;
+        }
         let mut interval = time::interval(self.time_interval);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
             let observed_slot = self.logical_slot_counter.load(Ordering::Relaxed);
-            while self.last_logical_slot < observed_slot {
-                self.last_logical_slot += 1;
-                let lambda =
-                    self.trans_num_per_interval as f64 * self.logical_slot_duration_secs.max(0.0);
-                if lambda <= 0.0 {
-                    continue;
-                }
-                // 泊松分布生成器：每个逻辑 slot 采样一次，避免真实时间变慢时 workload 继续堆积。
-                let poisson = Poisson::new(lambda).unwrap();
-
-                // 获取当前逻辑 slot 生成的消息数
-                let num_messages: usize = poisson.sample(&mut self.background_count_rng) as usize;
-
-                for _ in 0..num_messages {
-                    self.emit_one_transaction(false).await;
-                }
-
-                let mut attack_messages = 0usize;
-                if self.attack_mode == AttackMode::Flooding && self.attack_tx_rate_multiplier > 0.0
-                {
-                    let attack_lambda = lambda * self.attack_tx_rate_multiplier;
-                    if attack_lambda > 0.0 {
-                        let attack_poisson = Poisson::new(attack_lambda).unwrap();
-                        attack_messages =
-                            attack_poisson.sample(&mut self.attack_count_rng) as usize;
-                        for _ in 0..attack_messages {
-                            self.emit_one_transaction(true).await;
-                        }
-                    }
-                }
-                info!(
-                    "[{}]Transactions generated for logical_slot={} (λ={:.3}, flooding_extra={})",
-                    num_messages + attack_messages,
-                    self.last_logical_slot,
-                    lambda,
-                    attack_messages
-                );
-            }
+            self.generate_through_slot(observed_slot, false).await;
         }
     }
 
-    async fn emit_one_transaction(&mut self, adversarial_only: bool) {
+    async fn generate_through_slot(
+        &mut self,
+        observed_slot: u64,
+        acknowledge: bool,
+    ) -> (
+        coalition::GenerationBatch,
+        Vec<tokio::sync::oneshot::Receiver<bool>>,
+    ) {
+        let mut batch = coalition::GenerationBatch {
+            logical_slot: observed_slot,
+            ..coalition::GenerationBatch::default()
+        };
+        let mut completions = Vec::new();
+        while self.last_logical_slot < observed_slot {
+            self.last_logical_slot += 1;
+            let lambda =
+                self.trans_num_per_interval as f64 * self.logical_slot_duration_secs.max(0.0);
+            if lambda <= 0.0 {
+                continue;
+            }
+            // 泊松分布生成器：每个逻辑 slot 采样一次，避免真实时间变慢时 workload 继续堆积。
+            let poisson = Poisson::new(lambda).unwrap();
+
+            // 获取当前逻辑 slot 生成的消息数
+            let num_messages: usize = poisson.sample(&mut self.background_count_rng) as usize;
+            batch.sampled += num_messages as u64;
+
+            for _ in 0..num_messages {
+                if let Some(completion) = self.emit_one_transaction(false, acknowledge).await {
+                    completions.push(completion);
+                }
+            }
+
+            let mut attack_messages = 0usize;
+            if self.attack_mode == AttackMode::Flooding && self.attack_tx_rate_multiplier > 0.0 {
+                let attack_lambda = lambda * self.attack_tx_rate_multiplier;
+                if attack_lambda > 0.0 {
+                    let attack_poisson = Poisson::new(attack_lambda).unwrap();
+                    attack_messages = attack_poisson.sample(&mut self.attack_count_rng) as usize;
+                    batch.sampled += attack_messages as u64;
+                    for _ in 0..attack_messages {
+                        if let Some(completion) = self.emit_one_transaction(true, acknowledge).await
+                        {
+                            completions.push(completion);
+                        }
+                    }
+                }
+            }
+            info!(
+                "[{}]Transactions generated for logical_slot={} (λ={:.3}, flooding_extra={})",
+                num_messages + attack_messages,
+                self.last_logical_slot,
+                lambda,
+                attack_messages
+            );
+        }
+        batch.enqueued = completions.len() as u64;
+        (batch, completions)
+    }
+
+    async fn emit_one_transaction(
+        &mut self,
+        adversarial_only: bool,
+        acknowledge: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
         let candidates: Vec<String> = if adversarial_only {
             self.nodes_address
                 .iter()
@@ -988,7 +1241,7 @@ impl TransactionGenerator {
             self.nodes_address.clone()
         };
         if candidates.len() < 2 || self.nodes_address.len() < 2 {
-            return;
+            return None;
         }
         let route_rng = if adversarial_only {
             &mut self.attack_route_rng
@@ -1011,29 +1264,36 @@ impl TransactionGenerator {
             }
         }
         let Some(sender) = self.nodes_sender.get(&from) else {
-            return;
+            return None;
         };
-        let sent = sender.try_send(if adversarial_only {
-            Message::new_generate_attack_transaction_path_msg(to.clone())
+        let (generation_ack, completion) = if acknowledge {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            (Some(sender), Some(receiver))
         } else {
-            Message::new_generate_transaction_path_msg(to.clone())
+            (None, None)
+        };
+        let sent = sender.try_send(Message::GenerateTransactionPaths {
+            to: to.clone(),
+            self_generated_attack: adversarial_only,
+            generation_ack,
         });
         if sent.is_err() {
-            return;
+            return None;
         }
         self.generated_tx_counter.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut audit) = self.flooding_audit.lock() {
             if adversarial_only {
                 audit.attack.attack_tx_submitted += 1;
                 audit.attack.attack_fee_paid += self.transaction_fee;
-                audit.attack.attack_irrecoverable_cost_paid += self.transaction_fee;
+                audit.attack.attack_irrecoverable_cost_paid += self.irrecoverable_cost;
             }
         }
         if let Ok(mut ledger) = self.fee_spent.lock() {
-            // `with_fee` models an equal-size distributable fee and irrecoverable
-            // protocol cost. Both are paid by the transaction originator.
-            *ledger.entry(from).or_insert(0.0) += 2.0 * self.transaction_fee;
+            // The originator pays the distributable fee and the separately
+            // configured irrecoverable cost. Without an override this is 2F.
+            *ledger.entry(from).or_insert(0.0) += self.transaction_fee + self.irrecoverable_cost;
         }
+        completion
     }
 }
 
@@ -1340,6 +1600,167 @@ fn approximate_betweenness(graph: &Graph<String, ()>) -> HashMap<String, f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn sybil_wallets_have_independent_deterministic_indices() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+        let chain = Blockchain::new(Block::gen_genesis_block());
+        let honest = Node::new(
+            1,
+            0,
+            0,
+            chain.clone(),
+            sender.clone(),
+            8,
+            ConsensusType::Trail,
+            42,
+        );
+        let sybil =
+            Node::new_with_sybil_nodes(17, 0, 0, chain, sender, 2, 8, ConsensusType::Trail, 42);
+        let registry = network_validator_registry([&honest, &sybil]).unwrap();
+        let reversed = network_validator_registry([&sybil, &honest]).unwrap();
+        let addresses: Vec<_> = [
+            &honest,
+            &sybil,
+            &sybil.sybil_nodes[0],
+            &sybil.sybil_nodes[1],
+        ]
+        .into_iter()
+        .map(|node| node.wallet.address.as_str())
+        .collect();
+        let indices: HashSet<_> = addresses
+            .iter()
+            .map(|address| {
+                let index = registry.index(address).unwrap();
+                assert_eq!(registry.address(index).unwrap(), *address);
+                assert_eq!(reversed.index(address), Ok(index));
+                index
+            })
+            .collect();
+        assert_eq!(indices.len(), 4);
+        assert_ne!(
+            registry
+                .index(&sybil.sybil_nodes[0].wallet.address)
+                .unwrap(),
+            u64::from(sybil.sybil_nodes[0].index)
+        );
+        let wallets = [
+            &honest.wallet,
+            &sybil.sybil_nodes[0].wallet,
+            &sybil.sybil_nodes[1].wallet,
+            &sybil.wallet,
+        ];
+        let transaction = crate::blockchain::transaction::Transaction::new(
+            sybil.wallet.address.clone(),
+            1,
+            honest.wallet.clone(),
+        );
+        let mut path = crate::blockchain::path::TransactionPaths::new(transaction.clone());
+        for pair in wallets.windows(2) {
+            assert!(path.append_completed_hop(
+                pair[1].address.clone(),
+                pair[0].clone(),
+                pair[1].clone()
+            ));
+        }
+        let certificate = path.to_aggregated_signed_paths(&registry).unwrap();
+        assert_eq!(
+            certificate
+                .full_path(&sybil.wallet.address, &reversed)
+                .unwrap(),
+            path.node_sequence()
+        );
+        assert!(certificate.verify_at_epoch(&transaction, &sybil.wallet.address, 0, &reversed));
+        assert_eq!(
+            network_validator_registry([&honest, &sybil, &honest]).unwrap_err(),
+            ValidatorRegistryError::DuplicateAddress(honest.wallet.address)
+        );
+    }
+
+    #[tokio::test]
+    async fn coalition_workload_is_immediate_and_keeps_the_original_sampling_stream() {
+        let (a, mut a_rx) = tokio::sync::mpsc::channel(1024);
+        let (b, mut b_rx) = tokio::sync::mpsc::channel(1024);
+        let consumer_a = tokio::spawn(async move {
+            while let Some(Message::GenerateTransactionPaths { generation_ack, .. }) =
+                a_rx.recv().await
+            {
+                if let Some(reply) = generation_ack {
+                    let _ = reply.send(true);
+                }
+            }
+        });
+        let consumer_b = tokio::spawn(async move {
+            while let Some(Message::GenerateTransactionPaths { generation_ack, .. }) =
+                b_rx.recv().await
+            {
+                if let Some(reply) = generation_ack {
+                    let _ = reply.send(true);
+                }
+            }
+        });
+        let senders: HashMap<_, _> = [("a".to_string(), a), ("b".to_string(), b)].into();
+        let make = |audit| {
+            TransactionGenerator::new(
+                senders.clone(),
+                vec!["a".into(), "b".into()],
+                Duration::from_secs(60),
+                20,
+                7,
+                9,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                1.0,
+                Arc::new(Mutex::new(HashMap::new())),
+                audit,
+                0.00001,
+                0.00001,
+                HashSet::new(),
+                AttackMode::None,
+                0.0,
+            )
+        };
+        let immediate_audit = Arc::new(Mutex::new(FloodingAuditState::default()));
+        let legacy_audit = Arc::new(Mutex::new(FloodingAuditState::default()));
+        let mut immediate = make(immediate_audit.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        immediate.slot_requests = Some(receiver);
+        let generator = tokio::spawn(async move {
+            immediate.run().await;
+        });
+        let mut sampled = 0;
+        for logical_slot in 1..=2 {
+            let (reply, completion) = tokio::sync::oneshot::channel();
+            sender
+                .send(coalition::SlotWorkloadRequest {
+                    logical_slot,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let batch = tokio::time::timeout(Duration::from_secs(1), completion)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.logical_slot, logical_slot);
+            assert_eq!(batch.sampled, batch.generated);
+            assert_eq!(batch.rejected, 0);
+            sampled += batch.sampled;
+        }
+        assert!(sampled > 0);
+        let mut legacy = make(legacy_audit.clone());
+        legacy.generate_through_slot(2, false).await;
+        assert_eq!(
+            immediate_audit.lock().unwrap().background_workload_trace,
+            legacy_audit.lock().unwrap().background_workload_trace
+        );
+        assert_eq!(legacy.generated_tx_counter.load(Ordering::Relaxed), sampled);
+        generator.abort();
+        consumer_a.abort();
+        consumer_b.abort();
+    }
+
     use log::info;
     use rand::prelude::Distribution;
     use rand::rngs::StdRng;

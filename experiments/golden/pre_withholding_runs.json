@@ -1,0 +1,20 @@
+{
+  "baseline": "c08591b",
+  "configurations": {
+    "frozen_v1_adaptive_participation_main.yaml": "16f77b32636825a22abcf6fbe1f980ad010d7151e132ed001cf37bfe44ee02fb",
+    "frozen_v1_organic_capture_main.yaml": "7f97866ed86984665fd7374862308c12ef377441bebceff18ec13b0cb055a1af",
+    "frozen_v1_reinvestment_gini_main.yaml": "15c4adb64a0ffae50f49fa09e870b854744729839951c8a38bbc268fc5844c8c",
+    "frozen_v1_security_eta1.yaml": "9510016fc6fb2d604a899fb478f831bdfe0dcd2ee12145e7fbae47f2dda7df98",
+    "frozen_v1_security_main.yaml": "1cd682b8acd0c6219c9f737d046867cd604f2f1bf92d53ba22a9a1ad2fb2320d",
+    "frozen_v1_security_pilot.yaml": "76fed2d9f2ac207f8e0a97f5a6fbf8676e01cf008747dee234634266315078c2",
+    "frozen_v1_smoke.yaml": "106cd85bb7f6a125ee46ccda6455e4727d540635721d1138a2559ecc362b3a1c",
+    "trail_coalition_favoritism_main.yaml": "fdb10efb81476a03cf96855f426c5ce2b4678aece1821e0a45be1ec4d86c585e",
+    "trail_coalition_favoritism_pilot.yaml": "3c278813bf42d0669d55f06b8170d3b8e5dad1e6f6965cdd9946cd1a76008fb8",
+    "trail_cost_participation_estimator_v2.yaml": "353d042f0254799e97cd6c3e86bb486dc91e5c4461ae1cdb0b467f9c5019d676",
+    "trail_ersoy_full_cost5_estimator_v2.yaml": "e19b9da7ded80f65685e8b7e3cdf866834e9ac9b1400e2c3139e2c2a431fa0ff",
+    "trail_four_baselines_estimator_v2.yaml": "d6d84b2e64ca20b5e4481ada32283268d395105ba824a1f162644d2a9935170e",
+    "trail_four_mechanisms_extra8_v2.yaml": "ad741d65837ff0dea73ad4acd3cea3237f18723cdf8b1338343e107881706ea1",
+    "trail_full_theta025_cost5_estimator_v2.yaml": "7e2b05c2a069755feda292267f5625e5e018e9c975031a466fc2689c6be958fd",
+    "trail_transaction_flooding.yaml": "d759b988429f37aee95b6dec9599b9c13a2fef9973f92b108951617d82277177"
+  }
+}

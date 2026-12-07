@@ -4,9 +4,10 @@ use simplelog::{
     ColorChoice, CombinedLogger, ConfigBuilder, TermLogger, TerminalMode, WriteLogger,
 };
 use std::fs::File;
-use trail::consensus::trail::TrailConfig;
+use trail::consensus::trail::{RewardPolicy, TrailConfig};
 use trail::consensus::ConsensusType;
 use trail::network;
+use trail::network::coalition::CoalitionPathSelection;
 use trail::network::graph::TopologyType;
 use trail::network::{
     AdaptiveRelayConfig, AdversaryPlacement, AttackMode, RelayProfile, SimulationConfig,
@@ -94,6 +95,14 @@ struct Args {
     #[clap(long, default_value = "0.00001")]
     transaction_fee: f64,
 
+    /// Irrecoverable transaction cost; omitted preserves the historical g = fee convention
+    #[arg(long)]
+    irrecoverable_cost: Option<f64>,
+
+    /// Initial spendable balance, independent of economic stake
+    #[arg(long)]
+    initial_liquid_balance: Option<f64>,
+
     /// 图拓扑生成种子 (Graph topology generation seed)
     /// 用于固定网络拓扑结构，便于可重复实验
     #[clap(long, default_value = "888")]
@@ -136,6 +145,14 @@ struct Args {
     /// TRAIL EMA update coefficient beta
     #[clap(long)]
     beta: Option<f64>,
+
+    /// Transaction-fee rule under the shared PoS propagation model
+    #[arg(long, value_enum, default_value_t = RewardPolicy::Trail)]
+    reward_policy: RewardPolicy,
+
+    /// Ersoy geometric fee-share parameter, 0 < C < 1
+    #[arg(long, default_value_t = 0.25)]
+    ersoy_c: f64,
 
     /// Frozen TRAIL target depth D
     #[clap(long)]
@@ -321,6 +338,32 @@ struct Args {
     /// Extra adversarial transaction rate multiplier for flooding
     #[clap(long, default_value = "0.0")]
     attack_tx_rate_multiplier: f64,
+
+    /// Opt-in Fig. 4(b) terminal candidate collection; off preserves legacy experiments
+    #[arg(long, default_value_t = CoalitionPathSelection::Off)]
+    coalition_path_selection: CoalitionPathSelection,
+
+    /// Logical duration of the proposer-only incoming-prefix collection window
+    #[arg(long, default_value = "1000")]
+    coalition_candidate_window_ms: u64,
+
+    #[arg(long, default_value = "10")]
+    coalition_attack_start_epoch: u64,
+
+    /// Exclusive end of coalition favoritism; subsequent epochs use honest selection
+    #[arg(long, default_value = "50")]
+    coalition_attack_end_epoch: u64,
+
+    #[arg(long, default_value = "0")]
+    withholding_probability: f64,
+    #[arg(long, default_value = "10")]
+    withholding_start_epoch: u64,
+    #[arg(long, default_value = "50")]
+    withholding_end_epoch: u64,
+    #[arg(long, default_value = "1.4055695425812074e-7")]
+    withholding_forwarding_cost: f64,
+    #[arg(long, default_value = "8")]
+    withholding_node_workers: usize,
 }
 
 #[tokio::main]
@@ -332,6 +375,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_logger()?;
 
     let mut trail_config = TrailConfig::default();
+    trail_config.reward_policy = args.reward_policy;
+    trail_config.ersoy_c = args.ersoy_c;
+    if args.reward_policy == RewardPolicy::Ersoy {
+        if args.consensus != ConsensusType::Trail {
+            return Err("--reward-policy ersoy requires --consensus trail".into());
+        }
+        trail_config.eta = 0.0;
+    }
     if let Some(value) = args.trail_target_depth {
         trail_config.target_depth = value;
     }
@@ -398,6 +449,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         topology: args.topology,
         gini: args.gini,
         transaction_fee: args.transaction_fee,
+        irrecoverable_cost: args.irrecoverable_cost,
+        initial_liquid_balance: args.initial_liquid_balance,
         graph_seed: args.graph_seed,
         wallet_seed: args.wallet_seed,
         workload_seed: args.workload_seed,
@@ -443,6 +496,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         attack_mode: args.attack_mode,
         padding_identities: args.padding_identities,
         attack_tx_rate_multiplier: args.attack_tx_rate_multiplier,
+        coalition_path_selection: args.coalition_path_selection,
+        coalition_candidate_window_ms: args.coalition_candidate_window_ms,
+        coalition_attack_start_epoch: args.coalition_attack_start_epoch,
+        coalition_attack_end_epoch: args.coalition_attack_end_epoch,
+        withholding_probability: args.withholding_probability,
+        withholding_start_epoch: args.withholding_start_epoch,
+        withholding_end_epoch: args.withholding_end_epoch,
+        withholding_forwarding_cost: args.withholding_forwarding_cost,
+        withholding_node_workers: args.withholding_node_workers,
     };
     network::start_network(config).await;
     Ok(())

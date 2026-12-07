@@ -39,6 +39,7 @@ DIMENSION_KEYS = [
     "padding_identities",
     "trail_target_depth",
     "beta",
+    "ersoy_c",
     "trail_saturation_k",
     "trail_score_cost_reference",
     "trail_score_floor_kappa",
@@ -54,6 +55,7 @@ DIMENSION_KEYS = [
     "outage_validator_ids",
     "outage_common_slot_randomness",
     "attack_mode",
+    "transaction_fee",
 ]
 
 CLI_KEYS = {
@@ -65,6 +67,8 @@ CLI_KEYS = {
     "topology": "--topology",
     "stake_gini": "--gini",
     "transaction_fee": "--transaction-fee",
+    "irrecoverable_cost": "--irrecoverable-cost",
+    "initial_liquid_balance": "--initial-liquid-balance",
     "base_reward": "--base-reward",
     "reward_reinvestment_rate": "--reward-reinvestment-rate",
     "slot_duration": "--slot-duration",
@@ -74,6 +78,8 @@ CLI_KEYS = {
     "max_tx_per_block": "--max-tx-per-block",
     "trail_target_depth": "--trail-target-depth",
     "beta": "--beta",
+    "reward_policy": "--reward-policy",
+    "ersoy_c": "--ersoy-c",
     "trail_saturation_k": "--trail-saturation-k",
     "trail_score_cost_reference": "--trail-score-cost-reference",
     "trail_score_floor_kappa": "--trail-score-floor-kappa",
@@ -117,6 +123,15 @@ CLI_KEYS = {
     "attack_mode": "--attack-mode",
     "padding_identities": "--padding-identities",
     "attack_tx_rate_multiplier": "--attack-tx-rate-multiplier",
+    "coalition_path_selection": "--coalition-path-selection",
+    "coalition_candidate_window_ms": "--coalition-candidate-window-ms",
+    "coalition_attack_start_epoch": "--coalition-attack-start-epoch",
+    "coalition_attack_end_epoch": "--coalition-attack-end-epoch",
+    "withholding_probability": "--withholding-probability",
+    "withholding_start_epoch": "--withholding-start-epoch",
+    "withholding_end_epoch": "--withholding-end-epoch",
+    "withholding_forwarding_cost": "--withholding-forwarding-cost",
+    "withholding_node_workers": "--withholding-node-workers",
 }
 
 EXPERIMENT_OVERRIDE_KEYS = set(CLI_KEYS) | {
@@ -172,6 +187,14 @@ def seed_bundle(seed_value: int) -> Dict[str, int]:
 
 
 def protocol_cli(protocol_variant: str) -> Dict[str, Any]:
+    if protocol_variant == "pos":
+        return {"protocol": "pos", "protocol_label": "pos", "eta": 0.0}
+    if protocol_variant == "ersoy_fee":
+        return {"protocol": "trail", "protocol_label": protocol_variant,
+                "reward_policy": "ersoy", "eta": 0.0}
+    if protocol_variant == "trail_no_ema":
+        return {"protocol": "trail", "protocol_label": protocol_variant,
+                "reward_policy": "trail", "beta": 1.0}
     if protocol_variant.startswith("trail_eta"):
         encoded_eta = protocol_variant.removeprefix("trail_eta").replace("p", ".")
         try:
@@ -209,14 +232,19 @@ def expand_runs(spec: Dict[str, Any], only: Iterable[str] | None = None) -> List
         if only_set and name not in only_set:
             continue
         protocols = experiment.get("protocols", [defaults.get("protocol", "trail")])
+        dimension_keys = DIMENSION_KEYS + (
+            ["coalition_path_selection"] if "coalition_path_selection" in experiment else []
+        ) + (
+            ["withholding_probability"] if "withholding_probability" in experiment else []
+        )
         experiment_overrides = {
             key: experiment[key]
             for key in EXPERIMENT_OVERRIDE_KEYS
-            if key in experiment and key not in DIMENSION_KEYS
+            if key in experiment and key not in dimension_keys
         }
         dimensions = {
             key: as_list(experiment[key])
-            for key in DIMENSION_KEYS
+            for key in dimension_keys
             if key in experiment and key != "attack_mode"
         }
         if "attack_mode" in experiment:
@@ -462,7 +490,7 @@ def append_failed_log(statuses: List[Dict[str, Any]]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="experiments/configs/main.yaml")
+    parser.add_argument("--config", default="experiments/configs/frozen_v1_smoke.yaml")
     parser.add_argument("--only", action="append", help="Run only this experiment group")
     parser.add_argument("--protocol", action="append", help="Run only this protocol/protocol label")
     parser.add_argument("--seed-index", action="append", type=int, help="Run only this zero-based seed index")

@@ -24,6 +24,7 @@ from scipy.stats import t as student_t
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / "results" / "processed" / "trail_transaction_flooding_runs.csv"
 DEFAULT_OUTPUT = ROOT / "figures" / "trail_security"
+COMPACT_OUTPUT = ROOT / "figures" / "trail_securityV2"
 EXPECTED_MULTIPLIERS = (0.5, 1.0, 2.0, 5.0)
 EXPECTED_SEEDS = set(range(20))
 G_REF = 1e-5
@@ -141,10 +142,11 @@ def configure_style() -> None:
 
 
 def render(
-    fee_points: list[Point], contribution_points: list[Point], output_dir: Path
+    fee_points: list[Point], contribution_points: list[Point], output_dir: Path,
+    *, compact: bool = False,
 ) -> tuple[Path, Path]:
     configure_style()
-    fig, ax = plt.subplots(figsize=(3.45, 2.55))
+    fig, ax = plt.subplots(figsize=(3.45, 1.85 if compact else 2.55))
     ax.grid(axis="y", color="#E6E6E6", linewidth=0.7, zorder=0)
     ax.axvline(
         100.0,
@@ -154,12 +156,12 @@ def render(
         zorder=1,
     )
     ax.text(
-        100.0,
+        104.0 if compact else 100.0,
         0.965,
         "Background traffic",
         transform=ax.get_xaxis_transform(),
         color="#888888",
-        fontsize=7.0,
+        fontsize=6.3 if compact else 7.0,
         ha="left",
         va="top",
         zorder=2,
@@ -178,7 +180,7 @@ def render(
             markerfacecolor="white",
             markeredgewidth=1.1,
             linewidth=1.2,
-            markersize=4.8,
+            markersize=4.0 if compact else 4.8,
             capsize=2.5,
             label=label,
             zorder=3,
@@ -186,24 +188,35 @@ def render(
 
     traffic_rates = [100.0 * multiplier for multiplier in EXPECTED_MULTIPLIERS]
     ax.set_xticks(traffic_rates, ["50", "100", "200", "500"])
-    ax.set_xlabel("Self-generated traffic (tx/s)")
-    ax.set_ylabel("Ratio to paid amount (%)")
-    ax.set_ylim(bottom=0.0)
+    label_size = 8.4 if compact else plt.rcParams["axes.labelsize"]
+    ax.set_xlabel("Self-generated traffic (tx/s)", fontsize=label_size)
+    ax.set_ylabel("Ratio to paid amount (%)", fontsize=label_size)
+    ax.set_ylim(bottom=-0.10 if compact else 0.0)
     ax.margins(x=0.05)
     ax.spines["left"].set_linewidth(0.9)
     ax.spines["bottom"].set_linewidth(0.9)
     ax.tick_params(width=0.8, length=3)
-    ax.legend(
-        frameon=True,
-        framealpha=0.9,
-        facecolor="white",
-        edgecolor="#D0D0D0",
-        loc="upper right",
-        borderpad=0.35,
-        handletextpad=0.5,
-        fontsize=7.0,
-    )
-    fig.subplots_adjust(bottom=0.18, left=0.17, right=0.97, top=0.97)
+    if compact:
+        ax.set_axisbelow(True)
+        ax.set_yticks([0, 1, 2, 3])
+        ax.tick_params(labelsize=6.9)
+        fig.legend(*ax.get_legend_handles_labels(), ncol=2, loc="upper center",
+                   bbox_to_anchor=(0.55, 0.98), fontsize=6.1,
+                   facecolor="white", edgecolor="#D0D0D0", borderpad=0.35,
+                   handlelength=1.15, handletextpad=0.35, columnspacing=0.75)
+        fig.subplots_adjust(bottom=0.24, left=0.16, right=0.98, top=0.846)
+    else:
+        ax.legend(
+            frameon=True,
+            framealpha=0.9,
+            facecolor="white",
+            edgecolor="#D0D0D0",
+            loc="upper right",
+            borderpad=0.35,
+            handletextpad=0.5,
+            fontsize=7.0,
+        )
+        fig.subplots_adjust(bottom=0.18, left=0.17, right=0.97, top=0.97)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     pdf = output_dir / "trail_transaction_flooding.pdf"
@@ -217,13 +230,15 @@ def render(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--compact", action="store_true", help="Use the shorter layout")
     args = parser.parse_args()
 
     runs = load_runs(args.input)
     fee_points = summarize(runs, "fee_recovery")
     contribution_points = summarize(runs, "contribution_cost")
-    pdf, png = render(fee_points, contribution_points, args.output_dir)
+    output_dir = args.output_dir or (COMPACT_OUTPUT if args.compact else DEFAULT_OUTPUT)
+    pdf, png = render(fee_points, contribution_points, output_dir, compact=args.compact)
 
     print(f"selected nonzero-multiplier runs: {len(runs)}")
     for label, points in (

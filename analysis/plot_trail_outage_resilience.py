@@ -52,6 +52,7 @@ GROUPS_CSV = PROCESSED / "trail_outage_groups.csv"
 EXPECTED_TARGETS = (0.1, 0.2, 0.3)
 EXPECTED_ETAS = (0.0, 0.5, 1.0)
 EXPECTED_SEEDS = tuple(range(20))
+EXPECTED_VALIDATORS = 100
 EXPECTED_BETA = 0.8
 EXPECTED_START = 30
 EXPECTED_END = 130
@@ -222,7 +223,7 @@ def load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[
         raise ValueError(f"protocol/eta mismatch in {run_dir}")
     if not math.isclose(finite(meta["beta"], "beta"), EXPECTED_BETA):
         raise ValueError(f"unexpected beta in {run_dir}")
-    if int(meta["node_num"]) != 100 or int(meta["outage_start_epoch"]) != EXPECTED_START:
+    if int(meta["node_num"]) != EXPECTED_VALIDATORS or int(meta["outage_start_epoch"]) != EXPECTED_START:
         raise ValueError(f"unexpected validator count or outage start in {run_dir}")
     if int(meta["outage_duration_epochs"]) != 100 or int(meta["max_epochs"]) != EXPECTED_EPOCHS:
         raise ValueError(f"unexpected outage duration or epoch count in {run_dir}")
@@ -232,7 +233,7 @@ def load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[
         raise ValueError(f"incomplete run: {run_dir}")
     if status.get("exit_code") not in (None, 0):
         raise ValueError(f"nonzero exit status in {run_dir}")
-    if len(epoch_metrics) != EXPECTED_EPOCHS or len(node_metrics) != 100 * EXPECTED_EPOCHS:
+    if len(epoch_metrics) != EXPECTED_EPOCHS or len(node_metrics) != EXPECTED_VALIDATORS * EXPECTED_EPOCHS:
         raise ValueError(f"unexpected epoch/node row count in {run_dir}")
     if len(duties) != EXPECTED_DUTIES:
         raise ValueError(f"unexpected proposer duty count in {run_dir}: {len(duties)}")
@@ -266,7 +267,7 @@ def load_run(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[
             score_share: float | None = None
         else:
             nodes = rows_by_metric_epoch[source_epoch]
-            if len(nodes) != 100:
+            if len(nodes) != EXPECTED_VALIDATORS:
                 raise ValueError(f"missing node snapshot {source_epoch} in {run_dir}")
             group_weight = sum(
                 finite(row["normalized_proposer_weight"], "proposer weight")
@@ -655,10 +656,26 @@ def plot_weight(groups: list[dict[str, Any]], output: Path) -> tuple[Path, Path]
     return save(fig, output / "trail_outage_weight_dynamics")
 
 
-def plot_missed(groups: list[dict[str, Any]], output: Path) -> tuple[Path, Path]:
+def plot_missed(
+    groups: list[dict[str, Any]], run_rows: list[dict[str, Any]], output: Path
+) -> tuple[Path, Path]:
+    # Each seed and outage target use the same offline nodes for all eta values.
+    offline_counts: dict[float, list[int]] = defaultdict(list)
+    for row in run_rows:
+        if float(row["eta"]) == 0.0:
+            offline_counts[float(row["offline_stake_target"])].append(
+                int(row["offline_validator_count"])
+            )
+    mean_offline_pct = {
+        target: 100.0 * statistics.mean(offline_counts[target]) / EXPECTED_VALIDATORS
+        for target in EXPECTED_TARGETS
+    }
+
     fig, axis = plt.subplots(figsize=(3.45, 2.55))
+    last_point = {}
     for eta in EXPECTED_ETAS:
         style = ETA_STYLES[eta]
+        label = "PoS" if eta == 0.0 else f"TRAIL ({style['label']})"
         rows = sorted(
             (
                 row
@@ -667,9 +684,10 @@ def plot_missed(groups: list[dict[str, Any]], output: Path) -> tuple[Path, Path]
             ),
             key=lambda row: float(row["offline_stake_target"]),
         )
-        x = [100.0 * float(row["offline_stake_target"]) for row in rows]
+        x = [mean_offline_pct[float(row["offline_stake_target"])] for row in rows]
         y = [float(row["mean"]) for row in rows]
         ci = [float(row["ci95_halfwidth"]) for row in rows]
+        last_point[eta] = y[-1]
         axis.errorbar(
             x,
             y,
@@ -677,35 +695,30 @@ def plot_missed(groups: list[dict[str, Any]], output: Path) -> tuple[Path, Path]
             color=style["color"],
             linestyle=style["linestyle"],
             marker=style["marker"],
-            markerfacecolor=style["fill"],
+            markerfacecolor="none" if eta == 1.0 else style["fill"],
             markeredgecolor=style["color"],
             markeredgewidth=1.0,
             linewidth=1.2,
             markersize=4.5,
             capsize=2.5,
-            label=style["label"],
+            label=label,
             zorder=3,
         )
-    target_30 = {
-        float(row["eta"]): float(row["mean"])
-        for row in groups
-        if row["figure"] == "missed_slots"
-        and math.isclose(float(row["offline_stake_target"]), 0.3)
-    }
-    reduction = target_30[0.0] - target_30[1.0]
-    axis.text(
-        30.0,
-        target_30[1.0] - 2.6,
-        rf"${reduction:.2f}$ pp" "\n" r"below $\eta=0$",
-        color=GRAY,
+    reduction = last_point[0.0] - last_point[1.0]
+    axis.annotate(
+        f"Missed-slot rate\n{reduction:.2f} pp below PoS",
+        (mean_offline_pct[EXPECTED_TARGETS[-1]], last_point[1.0]),
+        xytext=(0, -38),
+        textcoords="offset points",
+        color=GREEN,
         fontsize=7.0,
-        ha="center",
+        ha="right",
         va="top",
         zorder=4,
     )
-    axis.set_xlabel("Offline stake target (%)")
+    axis.set_xlabel("Offline Nodes (%)")
     axis.set_ylabel("Missed-slot rate (%)")
-    axis.set_xlim(8, 32)
+    axis.margins(x=0.10)
     axis.set_ylim(0, 32)
     axis.set_xticks([10, 20, 30])
     axis.set_yticks([0, 10, 20, 30])
@@ -720,7 +733,28 @@ def main() -> None:
     parser.add_argument("--raw-root", type=Path, default=RAW_ROOT)
     parser.add_argument("--processed-dir", type=Path, default=PROCESSED)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    parser.add_argument("--missed-slots-input", type=Path,
+                        help="Render missed-slot rates from a per-run outage CSV.")
     args = parser.parse_args()
+
+    if args.missed_slots_input:
+        run_rows = read_csv(args.missed_slots_input)
+        keys = [
+            (float(row["eta"]), float(row["offline_stake_target"]), int(row["seed_value"]))
+            for row in run_rows
+        ]
+        expected = {
+            (eta, target, seed)
+            for eta in EXPECTED_ETAS
+            for target in EXPECTED_TARGETS
+            for seed in EXPECTED_SEEDS
+        }
+        if len(keys) != len(expected) or set(keys) != expected:
+            raise ValueError("expected one outage run per eta, target, and seed")
+        configure_style()
+        for path in plot_missed(group_statistics(run_rows, []), run_rows, args.output_dir):
+            print(path)
+        return
 
     run_rows, epoch_rows = load_and_validate(args.raw_root)
     groups = group_statistics(run_rows, epoch_rows)
@@ -745,7 +779,7 @@ def main() -> None:
     outputs = [
         *plot_score(groups, args.output_dir),
         *plot_weight(groups, args.output_dir),
-        *plot_missed(groups, args.output_dir),
+        *plot_missed(groups, run_rows, args.output_dir),
     ]
     print(f"validated runs: {len(run_rows)}")
     print(f"processed epoch rows: {len(epoch_rows)}")
@@ -756,7 +790,7 @@ def main() -> None:
         args.processed_dir / GROUPS_CSV.name,
         *outputs,
     ):
-        print(path.relative_to(ROOT))
+        print(path)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,10 @@ import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "figures" / "trail_security"
+COMPACT_OUTPUT = ROOT / "figures" / "trail_securityV2"
 
 DEPTHS = (2, 4, 8)
+HIGHLIGHTED_DEPTH = 8
 MAX_PATH_HOPS = 16
 INSERTED_IDENTITIES = range(1, 15)
 
@@ -133,62 +135,99 @@ def configure_style() -> None:
     )
 
 
-def render(maxima: list[Maximum], output_dir: Path) -> tuple[Path, Path]:
+def contribution_change_pct(ratio: float) -> float:
+    return 100 * (ratio - 1)
+
+
+def render(maxima: list[Maximum], output_dir: Path, *, compact: bool = False) -> tuple[Path, Path]:
     configure_style()
-    fig, ax = plt.subplots(figsize=(3.45, 2.55))
+    fig, ax = plt.subplots(figsize=(3.45, 1.85 if compact else 2.55))
     ax.grid(axis="y", color="#E6E6E6", linewidth=0.7, zorder=0)
 
+    compact_linestyles = {2: "--", 4: "-", 8: "-."}
     for depth in DEPTHS:
         selected = [item for item in maxima if item.depth == depth]
         color, marker = DEPTH_STYLE[depth]
         ax.plot(
             [item.inserted for item in selected],
-            [item.ratio for item in selected],
+            [contribution_change_pct(item.ratio) if compact else item.ratio for item in selected],
             color=color,
-            marker=marker,
+            marker=None if compact else marker,
+            linestyle=compact_linestyles[depth] if compact else "-",
             markerfacecolor="white",
             markeredgewidth=1.0,
-            linewidth=1.2,
+            linewidth=1.45 if compact and depth == HIGHLIGHTED_DEPTH else 1.2,
             markersize=4.5,
             label=fr"$D={depth}$",
             zorder=3,
         )
 
     ax.axhline(
-        1.0,
+        0.0 if compact else 1.0,
         color=GRAY,
         linestyle="--",
         linewidth=1.0,
-        label="Non-amplification bound",
+        label="No Inserted Identities" if compact else "Non-amplification bound",
         zorder=1,
     )
     ax.set_xlim(0.7, 14.3)
-    ax.set_ylim(0.0, 1.05)
+    ax.set_ylim((-104, 8) if compact else (0.0, 1.05))
     ax.set_xticks([1, 4, 7, 10, 14])
-    ax.set_xlabel("Inserted identities")
-    ax.set_ylabel("Maximum contribution ratio")
+    label_size = 8.4 if compact else plt.rcParams["axes.labelsize"]
+    ax.set_xlabel("Inserted Identities" if compact else "Inserted identities",
+                  fontsize=label_size)
+    ax.set_ylabel("Contribution Change (%)" if compact else "Maximum contribution ratio",
+                  fontsize=label_size, labelpad=2 if compact else None)
     ax.spines["left"].set_linewidth(0.9)
     ax.spines["bottom"].set_linewidth(0.9)
     ax.tick_params(width=0.8, length=3)
-    ax.legend(
-        frameon=True,
-        framealpha=0.92,
-        facecolor="white",
-        edgecolor="#D0D0D0",
-        ncol=2,
-        loc="upper right",
-        bbox_to_anchor=(0.99, 0.94),
-        borderpad=0.3,
-        columnspacing=0.75,
-        handlelength=1.45,
-        handletextpad=0.4,
-        labelspacing=0.25,
-    )
-    fig.subplots_adjust(bottom=0.18, left=0.155, right=0.97, top=0.97)
+    if compact:
+        ax.set_axisbelow(True)
+        ax.set_yticks([-100, -75, -50, -25, 0])
+        ax.tick_params(labelsize=6.9)
+        fig.legend(*ax.get_legend_handles_labels(), ncol=4, loc="upper center",
+                   bbox_to_anchor=(0.55, 0.98), fontsize=6.1,
+                   facecolor="white", edgecolor="#D0D0D0", borderpad=0.35,
+                   handlelength=1.15, handletextpad=0.35, columnspacing=0.75)
+        offsets = {1: (16, -13), 4: (12, 8), 10: (4, 12)}
+        color, marker = DEPTH_STYLE[HIGHLIGHTED_DEPTH]
+        for point in maxima:
+            if point.depth != HIGHLIGHTED_DEPTH or point.inserted not in offsets:
+                continue
+            change = contribution_change_pct(point.ratio)
+            first = point.inserted == 1
+            if not first:
+                ax.plot(point.inserted, change, marker=marker, markersize=3.2,
+                        markerfacecolor="white", color=color, zorder=4)
+            precision = 2 if first else 1
+            label = f"{change:.{precision}f}%".replace("-", "−")
+            ax.annotate(label, (point.inserted, change),
+                        xytext=offsets[point.inserted], textcoords="offset points",
+                        ha="left", va="center", color=color, fontsize=7.2 if first else 6.5,
+                        fontweight="semibold" if first else "normal",
+                        arrowprops=dict(arrowstyle="-", color=color, linewidth=0.6, shrinkB=0.5))
+        fig.subplots_adjust(bottom=0.24, left=0.16, right=0.98, top=0.846)
+    else:
+        ax.legend(
+            frameon=True,
+            framealpha=0.92,
+            facecolor="white",
+            edgecolor="#D0D0D0",
+            ncol=2,
+            loc="upper right",
+            bbox_to_anchor=(0.99, 0.94),
+            borderpad=0.3,
+            columnspacing=0.75,
+            handlelength=1.45,
+            handletextpad=0.4,
+            labelspacing=0.25,
+        )
+        fig.subplots_adjust(bottom=0.18, left=0.155, right=0.97, top=0.97)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    pdf = output_dir / "trail_path_padding.pdf"
-    png = output_dir / "trail_path_padding.png"
+    stem = "trail_path_padding_v2" if compact else "trail_path_padding"
+    pdf = output_dir / f"{stem}.pdf"
+    png = output_dir / f"{stem}.png"
     fig.savefig(pdf, facecolor="white")
     fig.savefig(png, dpi=300, facecolor="white")
     plt.close(fig)
@@ -197,11 +236,13 @@ def render(maxima: list[Maximum], output_dir: Path) -> tuple[Path, Path]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--compact", action="store_true", help="Use the shorter v2 layout")
     args = parser.parse_args()
 
     maxima = enumerate_maxima()
-    pdf, png = render(maxima, args.output_dir)
+    output_dir = args.output_dir or (COMPACT_OUTPUT if args.compact else DEFAULT_OUTPUT)
+    pdf, png = render(maxima, output_dir, compact=args.compact)
     for depth in DEPTHS:
         overall = max(
             (item for item in maxima if item.depth == depth),

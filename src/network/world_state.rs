@@ -1,15 +1,20 @@
 use crate::blockchain::block::{Block, BlockError, Body};
-use crate::blockchain::path::{conflicting_receipt_count, AggregatedSignedPaths, TransactionPaths};
+use crate::blockchain::path::{conflicting_receipt_count, TransactionPaths};
 use crate::blockchain::transaction::Transaction;
 use crate::blockchain::{BlockChainError, Blockchain};
 use crate::consensus::minotaur::MinotaurConsensus;
 use crate::consensus::pos::PosConsensus;
 use crate::consensus::pow::PowConsensus;
-use crate::consensus::trail::{TrailConfig, TrailConsensus};
-use crate::consensus::{Consensus, ConsensusMetricsSnapshot, ConsensusType, RandaoSeed, Validator};
+use crate::consensus::trail::{RewardPolicy, TrailConfig, TrailConsensus};
+use crate::consensus::{
+    Consensus, ConsensusMetricsSnapshot, ConsensusType, RandaoSeed, Validator, ValidatorRegistry,
+};
 use crate::metrics::{
     self, calculate_hhi, calculate_stake_concentration, AttackOnlyMetrics, EpochMetrics,
     FloodingAuditState, NodeEpochMetrics, RunSummary, SlotMetrics,
+};
+use crate::network::coalition::{
+    choose_path, coalition_gamma, CoalitionExperiment, EpochEconomics, SelectionAudit,
 };
 use crate::network::message::Message;
 use crate::network::{calculate_gini, AdaptiveRelayConfig, RelayProfile};
@@ -48,16 +53,19 @@ pub struct WorldState {
     pub nodes_sender: HashMap<String, Sender<Message>>,
     pub node_wallets: HashMap<String, Wallet>,
     pub node_mempools: HashMap<String, Arc<RwLock<HashMap<String, Arc<TransactionPaths>>>>>,
+    pub coalition_experiment: Option<CoalitionExperiment>,
     pub node_relay_profiles: HashMap<String, String>,
     pub node_relay_forward_counters: HashMap<String, Arc<AtomicU64>>,
     adaptive_relay_config: AdaptiveRelayConfig,
     adaptive_relay_costs: HashMap<String, f64>,
     adaptive_benefit_ema: Option<f64>,
+    adaptive_benefit_estimator: AdaptiveBenefitEstimator,
     adaptive_observation_window: AdaptiveObservationWindow,
     adaptive_update_round: u64,
     adaptive_failure_seed: u64,
     pub node_availability: HashMap<String, Arc<AtomicBool>>,
     pub blockchain: Arc<RwLock<Blockchain>>,
+    validator_registry: Arc<ValidatorRegistry>,
     pub consensus: Box<dyn Consensus>,
     consensus_name: String,
     metrics_filename: String,
@@ -162,36 +170,93 @@ struct AdaptiveObservationWindow {
     lazy: AdaptiveGroupObservation,
 }
 
+const ADAPTIVE_BENEFIT_ESTIMATOR_VERSION: &str = "ema_premiums_v2";
+
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveBenefitObservation {
+    reward_premium: f64,
+    work_premium: f64,
+}
+
+impl AdaptiveBenefitObservation {
+    fn benefit_per_forward(&self) -> Option<f64> {
+        if !self.reward_premium.is_finite()
+            || !self.work_premium.is_finite()
+            || self.work_premium <= 0.0
+        {
+            return None;
+        }
+        let benefit = self.reward_premium / self.work_premium;
+        benefit.is_finite().then_some(benefit)
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+struct AdaptiveBenefitEstimator {
+    premiums_ema: Option<AdaptiveBenefitObservation>,
+}
+
+impl AdaptiveBenefitEstimator {
+    fn smoothed_benefit(&self) -> Option<f64> {
+        self.premiums_ema?.benefit_per_forward()
+    }
+
+    fn observe(
+        &mut self,
+        observation: Option<AdaptiveBenefitObservation>,
+        alpha: f64,
+    ) -> Option<f64> {
+        // Forget old evidence on every scheduled observation, including missing
+        // ones. An invalid observation never authorizes an income-based switch.
+        if let Some(previous) = self.premiums_ema.as_mut() {
+            previous.reward_premium *= 1.0 - alpha;
+            previous.work_premium *= 1.0 - alpha;
+        }
+        let observation = observation.filter(|value| value.benefit_per_forward().is_some())?;
+        match self.premiums_ema.as_mut() {
+            Some(previous) => {
+                previous.reward_premium += alpha * observation.reward_premium;
+                previous.work_premium += alpha * observation.work_premium;
+            }
+            None => self.premiums_ema = Some(observation),
+        }
+        // Smooth premiums before dividing. This is a work-premium-weighted
+        // history of benefit ratios, so tiny denominators receive tiny weight.
+        // Negative reward evidence is retained rather than clipped.
+        self.smoothed_benefit()
+    }
+}
+
 impl AdaptiveObservationWindow {
-    fn observed_benefit_per_forward(&self) -> Option<f64> {
+    fn benefit_observation(&self) -> Option<AdaptiveBenefitObservation> {
         let reward_premium =
             self.active.expected_reward_per_stake()? - self.lazy.expected_reward_per_stake()?;
         let work_premium = self.active.forwards_per_stake()? - self.lazy.forwards_per_stake()?;
-        if work_premium > 0.0 && reward_premium.is_finite() {
-            Some(reward_premium / work_premium)
-        } else {
-            None
-        }
+        let observation = AdaptiveBenefitObservation {
+            reward_premium,
+            work_premium,
+        };
+        observation.benefit_per_forward()?;
+        Some(observation)
+    }
+
+    fn observed_benefit_per_forward(&self) -> Option<f64> {
+        self.benefit_observation()?.benefit_per_forward()
     }
 }
 
 fn adaptive_target_profile(
     active: bool,
-    benefit: f64,
+    benefit: Option<f64>,
     cost: f64,
     hysteresis: f64,
     explore_opposite: bool,
 ) -> RelayProfile {
-    let best_response = if active {
-        if benefit < cost * (1.0 - hysteresis) {
-            RelayProfile::Lazy
-        } else {
-            RelayProfile::Active
-        }
-    } else if benefit > cost * (1.0 + hysteresis) {
-        RelayProfile::Active
-    } else {
-        RelayProfile::Lazy
+    let best_response = match benefit {
+        Some(value) if active && value < cost * (1.0 - hysteresis) => RelayProfile::Lazy,
+        Some(value) if !active && value > cost * (1.0 + hysteresis) => RelayProfile::Active,
+        _ if active => RelayProfile::Active,
+        _ => RelayProfile::Lazy,
     };
     if explore_opposite {
         match best_response {
@@ -325,8 +390,8 @@ impl WorldState {
         generated_tx_counter: Arc<AtomicU64>,
         fee_spent: Arc<std::sync::Mutex<HashMap<String, f64>>>,
         flooding_audit: Arc<Mutex<FloodingAuditState>>,
-    ) -> (Self, Sender<Message>, Receiver<Message>) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(4096);
+    ) -> Self {
+        let validator_registry = blockchain.validator_registry().clone();
         let nodes_sender: HashMap<String, Sender<Message>> = HashMap::new();
         let slot_duration = Duration::from_secs(slot_duration_secs);
         let real_slot_duration = if real_time {
@@ -337,8 +402,12 @@ impl WorldState {
         let consensus_name = consensus_type.to_string();
         let consensus: Box<dyn Consensus> = match consensus_type {
             ConsensusType::Trail => Box::new(
-                TrailConsensus::new(base_reward, trail_config.clone())
-                    .expect("invalid TRAIL config"),
+                TrailConsensus::new(
+                    base_reward,
+                    trail_config.clone(),
+                    validator_registry.clone(),
+                )
+                .expect("invalid TRAIL config"),
             ),
             ConsensusType::POS => Box::new(PosConsensus::new(base_reward)),
             ConsensusType::POW => Box::new(PowConsensus::new(
@@ -422,89 +491,88 @@ impl WorldState {
             .open(&proposer_duties_filename)
             .ok();
 
-        (
-            WorldState {
-                current_slot: Arc::new(RwLock::new(SlotManager {
-                    randao_seeds: vec![],
-                    slot_duration,
-                    current_epoch: 0,
-                    current_slot: 0,
-                    next_seed: derive_election_seed(election_seed, 0, 0, 0),
-                    start_timestamp: genesis_block.header.timestamp,
-                })),
-                validators: Arc::new(RwLock::new(vec![])),
-                account_balances: Arc::new(RwLock::new(HashMap::new())),
-                nodes_sender,
-                node_wallets: HashMap::new(),
-                node_mempools: HashMap::new(),
-                node_relay_profiles: HashMap::new(),
-                node_relay_forward_counters: HashMap::new(),
-                adaptive_relay_config: AdaptiveRelayConfig::default(),
-                adaptive_relay_costs: HashMap::new(),
-                adaptive_benefit_ema: None,
-                adaptive_observation_window: AdaptiveObservationWindow::default(),
-                adaptive_update_round: 0,
-                adaptive_failure_seed: 0,
-                node_availability: HashMap::new(),
-                blockchain: Arc::new(RwLock::new(blockchain)),
-                consensus,
-                consensus_name,
-                metrics_filename: metrics_path.to_string_lossy().to_string(),
-                metrics_slots_file,
-                epoch_metrics_filename,
-                epoch_metrics_file,
-                node_epoch_metrics_filename,
-                node_epoch_metrics_file,
-                adaptive_relay_metrics_filename,
-                adaptive_relay_metrics_file,
-                inclusion_samples_filename,
-                inclusion_samples_file,
-                generation_samples_filename,
-                generation_samples_file,
-                run_summary_filename,
-                proposer_duties_filename,
-                proposer_duties_file,
-                run_id,
+        WorldState {
+            current_slot: Arc::new(RwLock::new(SlotManager {
+                randao_seeds: vec![],
                 slot_duration,
-                real_slot_duration,
-                slot_per_epoch,
-                election_seed,
-                outage_start_epoch: u64::MAX,
-                outage_duration_epochs: 0,
-                outage_validator_indices: HashSet::new(),
-                outage_validator_addresses: HashSet::new(),
-                outage_common_slot_randomness: false,
-                logical_slot_counter: Arc::new(AtomicU64::new(0)),
-                generated_tx_counter,
-                last_generated_tx_counter: 0,
-                fee_spent,
-                flooding_audit,
-                nodes_index: HashMap::new(),
-                adversarial_nodes: HashSet::new(),
-                focal_relayer_nodes: HashSet::new(),
-                node_degrees: HashMap::new(),
-                node_betweenness: HashMap::new(),
-                last_relay_forward_attempts: HashMap::new(),
-                epoch_proposer_counts: HashMap::new(),
-                total_included_tx: 0,
-                total_reward_income: HashMap::new(),
-                block_production_success: 0,
-                block_production_failed: 0,
-                last_block_production_success: 0,
-                last_block_production_failed: 0,
-                base_reward,
-                reward_reinvestment_rate: if reward_reinvestment_rate.is_finite() {
-                    reward_reinvestment_rate.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-                max_epochs,
-                max_tx_per_block,
-                confirmation_latency_adjustment_s,
+                current_epoch: 0,
+                current_slot: 0,
+                next_seed: derive_election_seed(election_seed, 0, 0, 0),
+                start_timestamp: genesis_block.header.timestamp,
+            })),
+            validators: Arc::new(RwLock::new(vec![])),
+            account_balances: Arc::new(RwLock::new(HashMap::new())),
+            nodes_sender,
+            node_wallets: HashMap::new(),
+            node_mempools: HashMap::new(),
+            coalition_experiment: None,
+            node_relay_profiles: HashMap::new(),
+            node_relay_forward_counters: HashMap::new(),
+            adaptive_relay_config: AdaptiveRelayConfig::default(),
+            adaptive_relay_costs: HashMap::new(),
+            adaptive_benefit_ema: None,
+            adaptive_benefit_estimator: AdaptiveBenefitEstimator::default(),
+            adaptive_observation_window: AdaptiveObservationWindow::default(),
+            adaptive_update_round: 0,
+            adaptive_failure_seed: 0,
+            node_availability: HashMap::new(),
+            blockchain: Arc::new(RwLock::new(blockchain)),
+            validator_registry,
+            consensus,
+            consensus_name,
+            metrics_filename: metrics_path.to_string_lossy().to_string(),
+            metrics_slots_file,
+            epoch_metrics_filename,
+            epoch_metrics_file,
+            node_epoch_metrics_filename,
+            node_epoch_metrics_file,
+            adaptive_relay_metrics_filename,
+            adaptive_relay_metrics_file,
+            inclusion_samples_filename,
+            inclusion_samples_file,
+            generation_samples_filename,
+            generation_samples_file,
+            run_summary_filename,
+            proposer_duties_filename,
+            proposer_duties_file,
+            run_id,
+            slot_duration,
+            real_slot_duration,
+            slot_per_epoch,
+            election_seed,
+            outage_start_epoch: u64::MAX,
+            outage_duration_epochs: 0,
+            outage_validator_indices: HashSet::new(),
+            outage_validator_addresses: HashSet::new(),
+            outage_common_slot_randomness: false,
+            logical_slot_counter: Arc::new(AtomicU64::new(0)),
+            generated_tx_counter,
+            last_generated_tx_counter: 0,
+            fee_spent,
+            flooding_audit,
+            nodes_index: HashMap::new(),
+            adversarial_nodes: HashSet::new(),
+            focal_relayer_nodes: HashSet::new(),
+            node_degrees: HashMap::new(),
+            node_betweenness: HashMap::new(),
+            last_relay_forward_attempts: HashMap::new(),
+            epoch_proposer_counts: HashMap::new(),
+            total_included_tx: 0,
+            total_reward_income: HashMap::new(),
+            block_production_success: 0,
+            block_production_failed: 0,
+            last_block_production_success: 0,
+            last_block_production_failed: 0,
+            base_reward,
+            reward_reinvestment_rate: if reward_reinvestment_rate.is_finite() {
+                reward_reinvestment_rate.clamp(0.0, 1.0)
+            } else {
+                0.0
             },
-            sender,
-            receiver,
-        )
+            max_epochs,
+            max_tx_per_block,
+            confirmation_latency_adjustment_s,
+        }
     }
 
     pub fn configure_adaptive_relay(&mut self, config: AdaptiveRelayConfig, failure_seed: u64) {
@@ -512,6 +580,7 @@ impl WorldState {
         self.adaptive_failure_seed = failure_seed;
         self.adaptive_relay_costs.clear();
         self.adaptive_benefit_ema = None;
+        self.adaptive_benefit_estimator = AdaptiveBenefitEstimator::default();
         self.adaptive_observation_window = AdaptiveObservationWindow::default();
         self.adaptive_update_round = 0;
         if !self.adaptive_relay_config.enabled {
@@ -698,7 +767,9 @@ impl WorldState {
             }));
         }
         self.consensus.next_slot(&validators, block_index);
-        self.logical_slot_counter.fetch_add(1, Ordering::Relaxed);
+        if self.coalition_experiment.is_none() {
+            self.logical_slot_counter.fetch_add(1, Ordering::Relaxed);
+        }
         let current_slot = self.get_current_slot().await;
         self.update_scheduled_availability(current_slot.current_epoch);
         let selection_seed = current_slot.next_seed;
@@ -760,6 +831,53 @@ impl WorldState {
             .unwrap_or(true);
         let mut produced = false;
         let mut failure_reason = "";
+        if let Some(experiment) = &mut self.coalition_experiment {
+            let preparation_start = Instant::now();
+            if scheduled_online {
+                let pool = experiment.pools.get(&miner_validator.address).unwrap();
+                pool.lock().await.prepare(
+                    current_slot.current_epoch,
+                    current_slot.current_slot,
+                    experiment.max_hops,
+                    validators.iter().map(|v| v.address.clone()).collect(),
+                );
+            }
+            // Only the opt-in mode exposes this slot's workload after the
+            // selected terminal receiver has opened its collection window.
+            let logical_slot = self.logical_slot_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let (reply, completion) = tokio::sync::oneshot::channel();
+            let workload_sender = experiment.workload_sender.as_ref().unwrap();
+            let generation = async {
+                workload_sender
+                    .send(crate::network::coalition::SlotWorkloadRequest {
+                        logical_slot,
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| "workload generator disconnected")?;
+                completion
+                    .await
+                    .map_err(|_| "slot generation acknowledgement cancelled")
+            };
+            experiment.generation_batch =
+                match time::timeout(Duration::from_secs(30), generation).await {
+                    Ok(Ok(batch)) => batch,
+                    error => {
+                        error!("Coalition workload generation failed: {:?}", error);
+                        eprintln!(
+                            "Coalition workload generation failed at epoch {} slot {}: {:?}",
+                            current_slot.current_epoch, current_slot.current_slot, error
+                        );
+                        std::process::exit(2);
+                    }
+                };
+            experiment.preparation_ms = preparation_start.elapsed().as_secs_f64() * 1000.0;
+            if scheduled_online {
+                let pool = experiment.pools.get(&miner_validator.address).unwrap();
+                let deadline = pool.lock().await.arm(experiment.window);
+                time::sleep_until(deadline).await;
+            }
+        }
         if !scheduled_online {
             warn!(
                 "Scheduled outage: proposer {} missed epoch {} slot {}",
@@ -903,7 +1021,7 @@ impl WorldState {
     }
 
     async fn build_canonical_block(
-        &self,
+        &mut self,
         miner: &Validator,
         epoch: u64,
         slot: u64,
@@ -919,7 +1037,10 @@ impl WorldState {
             .cloned()
             .ok_or(BlockError::InvalidBlock)?;
 
-        let transaction_paths_to_pack = {
+        let transaction_paths_to_pack = if self.coalition_experiment.is_some() {
+            self.finalize_coalition_candidates(miner, epoch, slot)
+                .await?
+        } else {
             let transaction_paths_cache = mempool.read().await;
             let blockchain = self.blockchain.read().await;
             let mut valid_paths: Vec<Arc<TransactionPaths>> = transaction_paths_cache
@@ -939,39 +1060,180 @@ impl WorldState {
             valid_paths
         };
 
-        if !transaction_paths_to_pack.is_empty() {
-            let mut transaction_paths_cache = mempool.write().await;
-            for paths in &transaction_paths_to_pack {
-                transaction_paths_cache.remove(&paths.transaction.hash);
-            }
-        }
-
         let mut transactions = Vec::with_capacity(transaction_paths_to_pack.len());
         let mut paths = Vec::with_capacity(transaction_paths_to_pack.len());
         for transaction_paths in transaction_paths_to_pack {
+            paths.push(transaction_paths.to_aggregated_signed_paths(&self.validator_registry)?);
             transactions.push(transaction_paths.transaction.clone());
-            paths.push(AggregatedSignedPaths::from_transaction_paths(
-                transaction_paths.as_ref().clone(),
-            ));
         }
 
         let (last_index, last_hash) = {
             let blockchain = self.blockchain.read().await;
             (blockchain.get_last_index(), blockchain.get_last_hash())
         };
-        Block::new(
+        let block = Block::new(
             last_index + 1,
             epoch,
             slot,
             last_hash,
             Body::new(transactions, paths),
             wallet,
-        )
+        )?;
+        if self.coalition_experiment.is_none() && !block.body.transactions.is_empty() {
+            let mut transaction_paths_cache = mempool.write().await;
+            for transaction in &block.body.transactions {
+                transaction_paths_cache.remove(&transaction.hash);
+            }
+        }
+        Ok(block)
+    }
+
+    async fn finalize_coalition_candidates(
+        &mut self,
+        miner: &Validator,
+        epoch: u64,
+        slot: u64,
+    ) -> Result<Vec<Arc<TransactionPaths>>, BlockError> {
+        let snapshot = self.consensus.metrics_snapshot();
+        let depth = snapshot.trail_depth.unwrap();
+        let theta = snapshot.trail_proposer_fee_ratio.unwrap();
+        let cost_reference = snapshot.trail_score_cost_reference.unwrap();
+        let experiment = self.coalition_experiment.as_mut().unwrap();
+        let pool = experiment.pools.get(&miner.address).unwrap().clone();
+        let mut window = pool.lock().await;
+        let mempool = self.node_mempools.get(&miner.address).unwrap();
+        let mut cache = mempool.write().await;
+        let blockchain = self.blockchain.read().await;
+        let pending = std::mem::take(&mut window.candidates);
+        let mut available: Vec<Arc<TransactionPaths>> = cache
+            .values()
+            .filter(|p| !blockchain.exist_transaction(&p.transaction.hash))
+            .cloned()
+            .collect();
+        for (hash, candidates) in &pending {
+            if !cache.contains_key(hash) && !blockchain.exist_transaction(hash) {
+                available.push(candidates[0].clone());
+            }
+        }
+        available.sort_by(|a, b| {
+            b.transaction
+                .fee
+                .total_cmp(&a.transaction.fee)
+                .then_with(|| a.transaction.timestamp.cmp(&b.transaction.timestamp))
+                .then_with(|| a.transaction.hash.cmp(&b.transaction.hash))
+        });
+        available.truncate(self.max_tx_per_block);
+        let selected_hashes: HashSet<String> = available
+            .iter()
+            .map(|p| p.transaction.hash.clone())
+            .collect();
+        let coalition_proposer = self.adversarial_nodes.contains(&miner.address);
+        let favoritism = experiment.uses_favoritism(epoch, coalition_proposer);
+        experiment.pending_audits.clear();
+        let mut packed = Vec::with_capacity(available.len());
+        for existing in available {
+            let hash = &existing.transaction.hash;
+            if cache.contains_key(hash) {
+                packed.push(existing);
+                continue;
+            }
+            let candidates = &pending[hash];
+            let honest_idx = choose_path(candidates, false, &self.adversarial_nodes, depth);
+            let favorite_idx = choose_path(candidates, true, &self.adversarial_nodes, depth);
+            let chosen_idx = if favoritism { favorite_idx } else { honest_idx };
+            let mut chosen = candidates[chosen_idx].as_ref().clone();
+            // The original receipt guard is mandatory and is never cleared.
+            if !chosen.complete_pending_hop(self.node_wallets[&miner.address].clone()) {
+                return Err(BlockError::InvalidBlock);
+            }
+            let certificate = chosen.to_aggregated_signed_paths(&self.validator_registry)?;
+            if !certificate.verify_at_epoch_uncached(
+                &chosen.transaction,
+                &miner.address,
+                epoch,
+                &self.validator_registry,
+            ) {
+                return Err(BlockError::InvalidBlock);
+            }
+            let honest = &candidates[honest_idx];
+            let favorite = &candidates[favorite_idx];
+            let h_gamma = coalition_gamma(honest, &self.adversarial_nodes, depth);
+            let f_gamma = coalition_gamma(favorite, &self.adversarial_nodes, depth);
+            let relay_budget = (1.0 - theta) * chosen.transaction.fee;
+            let q = TrailConsensus::transaction_credit_weight(
+                chosen.transaction.irrecoverable_cost,
+                cost_reference,
+            );
+            let honest_nodes: HashSet<String> = window
+                .validators
+                .difference(&self.adversarial_nodes)
+                .cloned()
+                .collect();
+            let honest_loss = relay_budget
+                * (coalition_gamma(honest, &honest_nodes, depth)
+                    - coalition_gamma(favorite, &honest_nodes, depth));
+            experiment.pending_audits.push(SelectionAudit {
+                epoch,
+                slot,
+                proposer: miner.address.clone(),
+                coalition_proposer,
+                phase: experiment.phase(epoch).to_string(),
+                applied_rule: if favoritism { "favoritism" } else { "honest" }.to_string(),
+                tx_hash: hash.clone(),
+                candidate_count: candidates.len(),
+                eligible: coalition_proposer && candidates.len() >= 2,
+                would_change: honest_idx != favorite_idx,
+                effective_change: chosen_idx != honest_idx,
+                honest_path: honest.node_sequence(),
+                favoritism_path: favorite.node_sequence(),
+                selected_path: chosen.node_sequence(),
+                honest_coalition_relay_reward: relay_budget * h_gamma,
+                favoritism_coalition_relay_reward: relay_budget * f_gamma,
+                honest_coalition_raw_contribution: q * h_gamma,
+                favoritism_coalition_raw_contribution: q * f_gamma,
+                local_honest_relay_reward_loss: honest_loss,
+                candidate_prefixes: candidates.clone(),
+                selected_certificate: certificate,
+            });
+            let chosen = Arc::new(chosen);
+            cache.insert(hash.clone(), chosen.clone());
+            packed.push(chosen);
+        }
+        // Candidates beyond block capacity return to ordinary first-receipt
+        // propagation, using the honest choice in BOTH arms. Only included
+        // transactions can be affected by the malicious selector.
+        let mut resume = Vec::new();
+        for (hash, candidates) in pending {
+            if !selected_hashes.contains(&hash)
+                && !cache.contains_key(&hash)
+                && !blockchain.exist_transaction(&hash)
+            {
+                let idx = choose_path(&candidates, false, &self.adversarial_nodes, depth);
+                resume.push(candidates[idx].clone());
+            }
+        }
+        experiment.rejected += window.rejected;
+        experiment.capped += window.capped;
+        experiment.write_window(&window, &miner.address);
+        window.collecting = false;
+        drop(blockchain);
+        drop(cache);
+        drop(window);
+        for path in resume {
+            let from = path.paths.last().unwrap().from.clone();
+            self.nodes_sender[&miner.address]
+                .try_send(Message::new_transaction_paths_msg(path, from))
+                .expect("unpacked candidates must resume ordinary propagation");
+        }
+        Ok(packed)
     }
 
     async fn apply_canonical_block(&mut self, block: &Block) -> Result<(), BlockChainError> {
         {
             self.blockchain.write().await.add_block(block.clone())?;
+        }
+        if let Some(experiment) = &mut self.coalition_experiment {
+            experiment.accept_block(block);
         }
         self.block_production_success += 1;
 
@@ -1025,7 +1287,7 @@ impl WorldState {
 
         let throughput = tx_count as f64 / self.slot_duration.as_secs_f64().max(1.0);
 
-        let paths = last_block.get_all_paths();
+        let paths = last_block.get_all_paths(&self.validator_registry);
         let path_stats = metrics::calculate_path_stats(paths);
 
         // Calculate stake concentration from stakes
@@ -1128,7 +1390,7 @@ impl WorldState {
         for block in &epoch_blocks {
             for (idx, tx) in block.body.transactions.iter().enumerate() {
                 let included_slot = block.header.epoch * self.slot_per_epoch + block.header.slot;
-                let evidence_eligible = block.verify_path_evidence(idx);
+                let evidence_eligible = block.verify_path_evidence(idx, &self.validator_registry);
                 if let Some(created_slot) = tx_logical_slot(tx, self.slot_per_epoch) {
                     let slots = included_slot.saturating_sub(created_slot);
                     let latency = slots as f64 * self.slot_duration.as_secs_f64()
@@ -1145,11 +1407,12 @@ impl WorldState {
                     ));
                 }
                 if let Some(path) = block.body.paths.get(idx) {
-                    let full_path = path.full_path(block.header.miner.clone());
-                    path_lengths.push(full_path.len().saturating_sub(1) as f64);
-                    for receiver in &full_path {
-                        conflict_count +=
-                            conflicting_receipt_count(&tx.hash, path.epoch, receiver) as u64;
+                    if let Ok(full_path) = block.decode_path(path, &self.validator_registry) {
+                        path_lengths.push(full_path.len().saturating_sub(1) as f64);
+                        for receiver in &full_path {
+                            conflict_count +=
+                                conflicting_receipt_count(&tx.hash, path.epoch, receiver) as u64;
+                        }
                     }
                 }
                 if evidence_eligible {
@@ -1333,6 +1596,44 @@ impl WorldState {
             .map(|ledger| ledger.clone())
             .unwrap_or_default();
         let raw_contribution = self.raw_epoch_contribution(&epoch_blocks, validators, &snapshot);
+        if let Some(experiment) = &mut self.coalition_experiment {
+            let coalition_sum = |values: &HashMap<String, f64>| {
+                self.adversarial_nodes
+                    .iter()
+                    .map(|address| values.get(address).copied().unwrap_or(0.0))
+                    .sum::<f64>()
+            };
+            let relay_reward = coalition_sum(&reward_report.relay_by_address);
+            let proposer_reward = coalition_sum(&reward_report.proposer_by_address);
+            let transaction_cost = experiment
+                .payments
+                .lock()
+                .unwrap()
+                .get(&epoch)
+                .copied()
+                .unwrap_or(0.0);
+            let rejected_candidates = std::mem::take(&mut experiment.rejected);
+            let capped_candidates = std::mem::take(&mut experiment.capped);
+            experiment.write_economics(&EpochEconomics {
+                epoch,
+                phase: experiment.phase(epoch).to_string(),
+                selection: experiment.selection.to_string(),
+                relay_reward,
+                proposer_reward,
+                transaction_cost,
+                modeled_net_income: relay_reward + proposer_reward - transaction_cost,
+                raw_contribution: coalition_sum(&raw_contribution),
+                honest_relay_reward: reward_report.total_relay_reward - relay_reward,
+                proposer_weight_share: adversary_proposer_weight_share,
+                next_epoch_expected_base_proposer_reward: self.slot_per_epoch as f64
+                    * self.base_reward
+                    * adversary_proposer_weight_share,
+                actual_stake_share: adversary_real_stake_share,
+                theoretical_weight_bound: theoretical_proposer_weight_bound,
+                rejected_candidates,
+                capped_candidates,
+            });
+        }
         let mut epoch_forward_attempts = HashMap::new();
         for validator in validators {
             let cumulative = self
@@ -1496,6 +1797,9 @@ impl WorldState {
                 "lazy" => &mut epoch_window.lazy,
                 _ => continue,
             };
+            // Common history-only mean-field estimator for all fee policies.
+            // For Ersoy this averages path-dependent proposer fees; realized
+            // proposer income is recorded separately for model diagnostics.
             let expected_proposer_reward = rewards.total_proposer_reward
                 * proposer_weights
                     .get(&validator.address)
@@ -1535,6 +1839,7 @@ impl WorldState {
                 epoch,
                 false,
                 None,
+                None,
                 0,
                 0,
                 0,
@@ -1548,19 +1853,17 @@ impl WorldState {
 
         let window = std::mem::take(&mut self.adaptive_observation_window);
         let observed_benefit = window.observed_benefit_per_forward();
-        if let Some(observed) = observed_benefit {
-            let alpha = self.adaptive_relay_config.benefit_ema_alpha;
-            self.adaptive_benefit_ema = Some(match self.adaptive_benefit_ema {
-                Some(previous) => alpha * observed + (1.0 - alpha) * previous,
-                None => observed,
-            });
-        }
+        let decision_benefit = self.adaptive_benefit_estimator.observe(
+            window.benefit_observation(),
+            self.adaptive_relay_config.benefit_ema_alpha,
+        );
+        self.adaptive_benefit_ema = self.adaptive_benefit_estimator.smoothed_benefit();
 
         let mut switched_active = 0usize;
         let mut switched_lazy = 0usize;
         let mut exploratory_decisions = 0usize;
         let mut reconsidered_validators = 0usize;
-        if let Some(benefit) = self.adaptive_benefit_ema {
+        {
             let mut candidates: Vec<String> = self.adaptive_relay_costs.keys().cloned().collect();
             candidates.sort_by(|left, right| {
                 self.nodes_index
@@ -1595,8 +1898,13 @@ impl WorldState {
                 if explore_opposite {
                     exploratory_decisions += 1;
                 }
-                let target =
-                    adaptive_target_profile(active, benefit, cost, hysteresis, explore_opposite);
+                let target = adaptive_target_profile(
+                    active,
+                    decision_benefit,
+                    cost,
+                    hysteresis,
+                    explore_opposite,
+                );
                 if active == (target == RelayProfile::Active) {
                     continue;
                 }
@@ -1621,6 +1929,7 @@ impl WorldState {
             epoch,
             true,
             observed_benefit,
+            decision_benefit,
             switched_active,
             switched_lazy,
             exploratory_decisions,
@@ -1670,6 +1979,7 @@ impl WorldState {
         epoch: u64,
         update_applied: bool,
         observed_benefit: Option<f64>,
+        decision_benefit: Option<f64>,
         switched_active: usize,
         switched_lazy: usize,
         exploratory_decisions: usize,
@@ -1698,6 +2008,21 @@ impl WorldState {
             .adaptive_benefit_ema
             .map(|value| format!("{value:.17e}"))
             .unwrap_or_default();
+        let decision = decision_benefit
+            .map(|value| format!("{value:.17e}"))
+            .unwrap_or_default();
+        let observation_valid = update_applied && observed_benefit.is_some();
+        let reward_premium_ema = self
+            .adaptive_benefit_estimator
+            .premiums_ema
+            .map(|value| format!("{:.17e}", value.reward_premium))
+            .unwrap_or_default();
+        let work_premium_ema = self
+            .adaptive_benefit_estimator
+            .premiums_ema
+            .map(|value| format!("{:.17e}", value.work_premium))
+            .unwrap_or_default();
+        let estimator = ADAPTIVE_BENEFIT_ESTIMATOR_VERSION;
         let active_reward = window
             .and_then(|value| value.active.expected_reward_per_stake())
             .map(|value| format!("{value:.17e}"))
@@ -1718,12 +2043,12 @@ impl WorldState {
             if file.metadata().map(|metadata| metadata.len()).unwrap_or(0) == 0 {
                 let _ = writeln!(
                     file,
-                    "epoch,window_epochs,update_applied,active_fraction,active_stake_share,observed_benefit_per_forward,smoothed_benefit_per_forward,active_expected_reward_per_stake,lazy_expected_reward_per_stake,active_forward_attempts_per_stake,lazy_forward_attempts_per_stake,switched_to_active,switched_to_lazy,exploratory_decisions,reconsidered_validators,mean_cost_per_forward"
+                    "epoch,window_epochs,update_applied,active_fraction,active_stake_share,observed_benefit_per_forward,smoothed_benefit_per_forward,active_expected_reward_per_stake,lazy_expected_reward_per_stake,active_forward_attempts_per_stake,lazy_forward_attempts_per_stake,switched_to_active,switched_to_lazy,exploratory_decisions,reconsidered_validators,mean_cost_per_forward,benefit_estimator,benefit_observation_valid,decision_benefit_per_forward,reward_premium_ema,work_premium_ema"
                 );
             }
             let _ = writeln!(
                 file,
-                "{epoch},{window_epochs},{update_applied},{active_fraction:.9},{active_stake_share:.9},{observed},{smoothed},{active_reward},{lazy_reward},{active_work},{lazy_work},{switched_active},{switched_lazy},{exploratory_decisions},{reconsidered_validators},{mean_cost:.17e}"
+                "{epoch},{window_epochs},{update_applied},{active_fraction:.9},{active_stake_share:.9},{observed},{smoothed},{active_reward},{lazy_reward},{active_work},{lazy_work},{switched_active},{switched_lazy},{exploratory_decisions},{reconsidered_validators},{mean_cost:.17e},{estimator},{observation_valid},{decision},{reward_premium_ema},{work_premium_ema}"
             );
             let _ = file.flush();
         }
@@ -1810,6 +2135,15 @@ impl WorldState {
     }
 
     async fn write_run_summary(&self, completed_epochs: u64) {
+        if let Some(experiment) = &self.coalition_experiment {
+            let payments = experiment.payments.lock().unwrap().clone();
+            let path = self
+                .run_summary_filename
+                .parent()
+                .unwrap()
+                .join("coalition_actual_payments.json");
+            std::fs::write(path, serde_json::to_vec_pretty(&payments).unwrap()).unwrap();
+        }
         let fee_spent = self
             .fee_spent
             .lock()
@@ -1901,10 +2235,12 @@ impl WorldState {
                 let Some(path) = block.body.paths.get(idx) else {
                     continue;
                 };
-                if !block.verify_path_evidence(idx) {
+                if !block.verify_path_evidence(idx, &self.validator_registry) {
                     continue;
                 }
-                let full_path = path.full_path(block.header.miner.clone());
+                let Ok(full_path) = block.decode_path(path, &self.validator_registry) else {
+                    continue;
+                };
                 let path_length = full_path.len().saturating_sub(1);
                 if path_length < 2 {
                     continue;
@@ -1912,8 +2248,7 @@ impl WorldState {
                 for position in 1..path_length {
                     let relayer = &full_path[position];
                     if validator_set.contains(relayer.as_str()) {
-                        let gamma =
-                            TrailConsensus::gamma_for_depth(depth, position, path_length);
+                        let gamma = TrailConsensus::gamma_for_depth(depth, position, path_length);
                         let q = TrailConsensus::transaction_credit_weight(
                             tx.irrecoverable_cost,
                             snapshot.trail_score_cost_reference.unwrap_or(1.0),
@@ -1945,15 +2280,36 @@ impl WorldState {
                 }
                 report.attack_tx_included += 1;
                 if self.adversarial_nodes.contains(&block.header.miner) {
-                    report.attack_proposer_fee_recovery += theta * tx.fee;
+                    let fee_share = if snapshot.reward_policy == Some(RewardPolicy::Ersoy) {
+                        block
+                            .body
+                            .paths
+                            .get(idx)
+                            .filter(|_| block.verify_path_evidence(idx, &self.validator_registry))
+                            .map(|path| {
+                                let k = path.paths.len().max(1);
+                                TrailConsensus::ersoy_fee_share(
+                                    tx.fee,
+                                    snapshot.ersoy_c.unwrap_or(0.25),
+                                    k,
+                                    k,
+                                )
+                            })
+                            .unwrap_or(0.0)
+                    } else {
+                        theta * tx.fee
+                    };
+                    report.attack_proposer_fee_recovery += fee_share;
                 }
                 let Some(path) = block.body.paths.get(idx) else {
                     continue;
                 };
-                if !block.verify_path_evidence(idx) {
+                if !block.verify_path_evidence(idx, &self.validator_registry) {
                     continue;
                 }
-                let full_path = path.full_path(block.header.miner.clone());
+                let Ok(full_path) = block.decode_path(path, &self.validator_registry) else {
+                    continue;
+                };
                 let path_length = full_path.len().saturating_sub(1);
                 if path_length < 2 {
                     continue;
@@ -1972,7 +2328,17 @@ impl WorldState {
                         continue;
                     }
                     let gamma = TrailConsensus::gamma_for_depth(depth, position, path_length);
-                    report.attack_relay_fee_recovery += relay_budget * gamma;
+                    report.attack_relay_fee_recovery +=
+                        if snapshot.reward_policy == Some(RewardPolicy::Ersoy) {
+                            TrailConsensus::ersoy_fee_share(
+                                tx.fee,
+                                snapshot.ersoy_c.unwrap_or(0.25),
+                                position,
+                                path_length,
+                            )
+                        } else {
+                            relay_budget * gamma
+                        };
                     report.attack_coalition_raw_contribution += cost_weight * gamma;
                 }
             }
@@ -1984,62 +2350,32 @@ impl WorldState {
         &self,
         blocks: &[Block],
         validators: &[Validator],
-        snapshot: &ConsensusMetricsSnapshot,
+        _snapshot: &ConsensusMetricsSnapshot,
     ) -> EpochRewardReport {
-        let validator_set: HashSet<&str> = validators.iter().map(|v| v.address.as_str()).collect();
         let mut report = EpochRewardReport::default();
-        let theta = snapshot.trail_proposer_fee_ratio.unwrap_or(1.0);
-        let depth = snapshot.trail_depth.unwrap_or(1);
         for block in blocks {
-            let total_fee: f64 = block.body.transactions.iter().map(|tx| tx.fee).sum();
-            let proposer_reward = if snapshot.trail_depth.is_some() {
-                self.base_reward + theta * total_fee
+            if let Some(plan) = self.consensus.block_reward_plan(block, validators) {
+                *report
+                    .proposer_by_address
+                    .entry(block.header.miner.clone())
+                    .or_insert(0.0) += plan.proposer_reward;
+                report.total_proposer_reward += plan.proposer_reward;
+                report.total_relay_reward += plan.relay_reward;
+                report.burned_relay_fee += plan.burned_relay_fee;
+                for delta in plan.rewards {
+                    if delta.address != block.header.miner {
+                        *report.relay_by_address.entry(delta.address).or_insert(0.0) +=
+                            delta.amount;
+                    }
+                }
             } else {
-                self.base_reward + total_fee
-            };
-            *report
-                .proposer_by_address
-                .entry(block.header.miner.clone())
-                .or_insert(0.0) += proposer_reward;
-            report.total_proposer_reward += proposer_reward;
-
-            if snapshot.trail_depth.is_none() {
-                continue;
-            }
-            for (idx, tx) in block.body.transactions.iter().enumerate() {
-                let relay_budget = (1.0 - theta) * tx.fee;
-                let Some(path) = block.body.paths.get(idx) else {
-                    report.burned_relay_fee += relay_budget;
-                    continue;
-                };
-                if !block.verify_path_evidence(idx) {
-                    report.burned_relay_fee += relay_budget;
-                    continue;
-                }
-                let full_path = path.full_path(block.header.miner.clone());
-                let path_length = full_path.len().saturating_sub(1);
-                if path_length < 2 {
-                    report.burned_relay_fee += relay_budget;
-                    continue;
-                }
-                let mut paid = 0.0;
-                for position in 1..path_length {
-                    let relayer = &full_path[position];
-                    if !validator_set.contains(relayer.as_str()) {
-                        continue;
-                    }
-                    let amount = relay_budget
-                        * TrailConsensus::gamma_for_depth(depth, position, path_length);
-                    if amount > 0.0 {
-                        paid += amount;
-                        *report
-                            .relay_by_address
-                            .entry(relayer.clone())
-                            .or_insert(0.0) += amount;
-                    }
-                }
-                report.total_relay_reward += paid;
-                report.burned_relay_fee += (relay_budget - paid).max(0.0);
+                let proposer_reward =
+                    self.base_reward + block.body.transactions.iter().map(|tx| tx.fee).sum::<f64>();
+                *report
+                    .proposer_by_address
+                    .entry(block.header.miner.clone())
+                    .or_insert(0.0) += proposer_reward;
+                report.total_proposer_reward += proposer_reward;
             }
         }
         report
@@ -2073,10 +2409,12 @@ impl WorldState {
                 let Some(path) = block.body.paths.get(idx) else {
                     continue;
                 };
-                if !block.verify_path_evidence(idx) {
+                if !block.verify_path_evidence(idx, &self.validator_registry) {
                     continue;
                 }
-                let full_path = path.full_path(block.header.miner.clone());
+                let Ok(full_path) = block.decode_path(path, &self.validator_registry) else {
+                    continue;
+                };
                 let path_length = full_path.len().saturating_sub(1);
                 if path_length < 2 {
                     continue;
@@ -2093,7 +2431,16 @@ impl WorldState {
                         continue;
                     }
                     let gamma = TrailConsensus::gamma_for_depth(depth, position, path_length);
-                    let reward = relay_budget * gamma;
+                    let reward = if snapshot.reward_policy == Some(RewardPolicy::Ersoy) {
+                        TrailConsensus::ersoy_fee_share(
+                            tx.fee,
+                            snapshot.ersoy_c.unwrap_or(0.25),
+                            position,
+                            path_length,
+                        )
+                    } else {
+                        relay_budget * gamma
+                    };
                     let contribution = q * gamma;
                     report.relay_reward += reward;
                     report.raw_contribution += contribution;
@@ -2124,7 +2471,19 @@ impl WorldState {
                         Message::ReceiveBecomeValidator(validator) => {
                             let shared_self = shared_self.write().await;
                             let mut validators = shared_self.validators.write().await;
-                            validators.retain(|v| v.address != validator.address);
+                            if let Err(error) =
+                                shared_self.validator_registry.index(&validator.address)
+                            {
+                                warn!("Rejecting validator registration: {error}");
+                                continue;
+                            }
+                            if validators.iter().any(|v| v.address == validator.address) {
+                                warn!(
+                                    "Rejecting duplicate validator registration for {}",
+                                    validator.address
+                                );
+                                continue;
+                            }
                             validators.push(validator.clone());
                             drop(validators);
                             let mut balances = shared_self.account_balances.write().await;
@@ -2516,6 +2875,197 @@ mod tests {
     use crate::network::node::{Neighbor, Node};
     use log::info;
 
+    /// A real four-validator diamond, delivered through the ordinary node
+    /// message handlers. This is an integration test, not a simulation batch.
+    async fn coalition_diamond(
+        selection: crate::network::coalition::CoalitionPathSelection,
+    ) -> f64 {
+        use crate::network::coalition::{CandidateWindow, CoalitionExperiment};
+        let origin = Wallet::new();
+        let mut relays = [Wallet::new(), Wallet::new()];
+        relays.sort_by(|a, b| a.address.cmp(&b.address));
+        let miner = Wallet::new();
+        let genesis = Block::gen_genesis_block();
+        let registry = Arc::new(
+            ValidatorRegistry::from_wallets([&origin, &relays[0], &relays[1], &miner]).unwrap(),
+        );
+        let blockchain = Blockchain::new(genesis.clone()).with_validator_registry(registry);
+        let directory =
+            std::env::temp_dir().join(format!("trail-coalition-test-{}", miner.address));
+        let config = TrailConfig::default();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(4096);
+        let mut world = WorldState::new(
+            genesis,
+            ConsensusType::Trail,
+            blockchain.clone(),
+            1,
+            5,
+            20,
+            8,
+            config.clone(),
+            0.1,
+            0.0,
+            4,
+            20,
+            "diamond".to_string(),
+            2,
+            80,
+            directory.clone(),
+            "coalition-test".to_string(),
+            1,
+            false,
+            0.05,
+            0.0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(FloodingAuditState::default())),
+        );
+        assert!(world.coalition_experiment.is_none());
+        let mut experiment =
+            CoalitionExperiment::new(&directory, selection, Duration::from_secs(1), 0, 1);
+        let pool = Arc::new(tokio::sync::Mutex::new(CandidateWindow::default()));
+        let wallets = [
+            origin.clone(),
+            relays[0].clone(),
+            relays[1].clone(),
+            miner.clone(),
+        ];
+        pool.lock().await.open(
+            0,
+            Instant::now() + Duration::from_secs(10),
+            16,
+            wallets.iter().map(|w| w.address.clone()).collect(),
+        );
+        let mut proposer = Node::new_with_wallet(
+            3,
+            0,
+            0,
+            blockchain.clone(),
+            miner.clone(),
+            sender.clone(),
+            80,
+            ConsensusType::Trail,
+        );
+        assert!(proposer.coalition_candidates.is_none());
+        proposer.coalition_candidates = Some(pool.clone());
+        let proposer_sender = proposer.sender.clone();
+        world
+            .node_wallets
+            .insert(miner.address.clone(), miner.clone());
+        world.node_mempools.insert(
+            miner.address.clone(),
+            proposer.transaction_paths_cache.clone(),
+        );
+        world
+            .nodes_sender
+            .insert(miner.address.clone(), proposer_sender.clone());
+        experiment.pools.insert(miner.address.clone(), pool.clone());
+        world.coalition_experiment = Some(experiment);
+        world
+            .adversarial_nodes
+            .extend([relays[1].address.clone(), miner.address.clone()]);
+        let validators: Vec<Validator> = wallets
+            .iter()
+            .map(|w| Validator::new(w.address.clone(), 1.0, 1.0))
+            .collect();
+        let tx = Transaction::with_costs(miner.address.clone(), 0, 0.001, 0.00001, origin.clone());
+        let mut handles = vec![tokio::spawn(async move {
+            proposer.run().await;
+        })];
+        for (i, relay) in relays.iter().enumerate() {
+            let mut node = Node::new_with_wallet(
+                i as u32 + 1,
+                0,
+                0,
+                blockchain.clone(),
+                relay.clone(),
+                sender.clone(),
+                80,
+                ConsensusType::Trail,
+            );
+            node.relay_profile = RelayProfile::Active;
+            node.tx_propagation_delay = 0;
+            node.neighbors.push(Neighbor::new(
+                3,
+                miner.address.clone(),
+                proposer_sender.clone(),
+            ));
+            let relay_sender = node.sender.clone();
+            handles.push(tokio::spawn(async move {
+                node.run().await;
+            }));
+            let mut path = TransactionPaths::new_with_epoch(tx.clone(), 0);
+            assert!(path.append_outgoing_hop(relay.address.clone(), origin.clone()));
+            relay_sender
+                .send(Message::new_transaction_paths_msg(
+                    Arc::new(path),
+                    origin.address.clone(),
+                ))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if pool.lock().await.candidates.get(&tx.hash).map(Vec::len) == Some(2) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both genuine relay paths must reach the proposer before signing");
+        assert!(world.node_mempools[&miner.address].read().await.is_empty());
+        let prefixes = pool.lock().await.candidates[&tx.hash].clone();
+        assert!(prefixes
+            .iter()
+            .all(|p| p.verify_pending_prefix(&miner.address, 0, 16)));
+        assert_eq!(conflicting_receipt_count(&tx.hash, 0, &miner.address), 0);
+        let block = world
+            .build_canonical_block(&validators[3], 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(block.body.transactions.len(), 1);
+        assert!(block.verify_path_evidence(0, &world.validator_registry));
+        assert!(block.verify());
+        let audit = &world.coalition_experiment.as_ref().unwrap().pending_audits[0];
+        assert_eq!(audit.candidate_count, 2);
+        assert!(audit.eligible && audit.would_change);
+        assert_eq!(
+            audit.effective_change,
+            selection == crate::network::coalition::CoalitionPathSelection::Favoritism
+        );
+        assert!(audit.favoritism_coalition_relay_reward > audit.honest_coalition_relay_reward);
+        assert_eq!(conflicting_receipt_count(&tx.hash, 0, &miner.address), 0);
+        world.apply_canonical_block(&block).await.unwrap();
+        let plan = world
+            .consensus
+            .block_reward_plan(&block, &validators)
+            .unwrap();
+        let income = plan
+            .rewards
+            .iter()
+            .filter(|r| world.adversarial_nodes.contains(&r.address))
+            .map(|r| r.amount)
+            .sum();
+        let audit_lines =
+            std::fs::read_to_string(directory.join("coalition_path_selections.jsonl")).unwrap();
+        assert_eq!(audit_lines.lines().count(), 1);
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        income
+    }
+
+    #[tokio::test]
+    async fn coalition_real_candidates_produce_valid_blocks_and_incremental_income() {
+        use crate::network::coalition::CoalitionPathSelection;
+        let honest_income = coalition_diamond(CoalitionPathSelection::Honest).await;
+        let favoritism_income = coalition_diamond(CoalitionPathSelection::Favoritism).await;
+        assert!(favoritism_income > honest_income);
+    }
+
     #[test]
     fn adaptive_window_uses_reward_premium_over_extra_work() {
         let window = AdaptiveObservationWindow {
@@ -2552,15 +3102,15 @@ mod tests {
     #[test]
     fn adaptive_best_response_respects_hysteresis() {
         assert_eq!(
-            adaptive_target_profile(false, 1.2, 1.0, 0.05, false),
+            adaptive_target_profile(false, Some(1.2), 1.0, 0.05, false),
             RelayProfile::Active
         );
         assert_eq!(
-            adaptive_target_profile(true, 0.8, 1.0, 0.05, false),
+            adaptive_target_profile(true, Some(0.8), 1.0, 0.05, false),
             RelayProfile::Lazy
         );
         assert_eq!(
-            adaptive_target_profile(true, 1.0, 1.0, 0.05, false),
+            adaptive_target_profile(true, Some(1.0), 1.0, 0.05, false),
             RelayProfile::Active
         );
     }
@@ -2568,12 +3118,125 @@ mod tests {
     #[test]
     fn adaptive_exploration_tries_opposite_best_response() {
         assert_eq!(
-            adaptive_target_profile(false, 1.2, 1.0, 0.05, true),
+            adaptive_target_profile(false, Some(1.2), 1.0, 0.05, true),
             RelayProfile::Lazy
         );
         assert_eq!(
-            adaptive_target_profile(true, 0.8, 1.0, 0.05, true),
+            adaptive_target_profile(true, Some(0.8), 1.0, 0.05, true),
             RelayProfile::Active
+        );
+    }
+
+    #[test]
+    fn adaptive_premium_ema_downweights_a_tiny_work_difference() {
+        let mut estimator = AdaptiveBenefitEstimator::default();
+        let first = AdaptiveBenefitObservation {
+            reward_premium: 10.0,
+            work_premium: 100.0,
+        };
+        assert_eq!(estimator.observe(Some(first), 0.25), Some(0.1));
+        let weak = AdaptiveBenefitObservation {
+            reward_premium: -0.1,
+            work_premium: 0.001,
+        };
+        let benefit = estimator.observe(Some(weak), 0.25).unwrap();
+        // An EMA of ratios would jump to -24.925 on this observation.
+        assert!((benefit - 7.475 / 75.00025).abs() < 1e-12);
+        assert!(benefit > 0.09);
+    }
+
+    #[test]
+    fn adaptive_missing_observation_cannot_authorize_a_stale_decision() {
+        let mut estimator = AdaptiveBenefitEstimator::default();
+        estimator.observe(
+            Some(AdaptiveBenefitObservation {
+                reward_premium: -2.0,
+                work_premium: 10.0,
+            }),
+            0.25,
+        );
+        assert_eq!(estimator.observe(None, 0.25), None);
+        let decayed = estimator.premiums_ema.unwrap();
+        assert_eq!(decayed.reward_premium, -1.5);
+        assert_eq!(decayed.work_premium, 7.5);
+        assert_eq!(estimator.smoothed_benefit(), Some(-0.2));
+        assert_eq!(
+            adaptive_target_profile(true, None, 1.0, 0.1, false),
+            RelayProfile::Active
+        );
+        assert_eq!(
+            adaptive_target_profile(false, None, 1.0, 0.1, false),
+            RelayProfile::Lazy
+        );
+    }
+
+    #[test]
+    fn adaptive_missing_group_can_be_restored_by_exploration() {
+        assert_eq!(
+            adaptive_target_profile(true, None, 1.0, 0.1, true),
+            RelayProfile::Lazy
+        );
+        assert_eq!(
+            adaptive_target_profile(false, None, 1.0, 0.1, true),
+            RelayProfile::Active
+        );
+    }
+
+    #[test]
+    fn adaptive_estimator_preserves_supported_negative_rewards() {
+        let mut estimator = AdaptiveBenefitEstimator::default();
+        let benefit = estimator.observe(
+            Some(AdaptiveBenefitObservation {
+                reward_premium: -2.0,
+                work_premium: 10.0,
+            }),
+            0.25,
+        );
+        assert_eq!(benefit, Some(-0.2));
+        assert_eq!(
+            adaptive_target_profile(true, benefit, 1.0, 0.1, false),
+            RelayProfile::Lazy
+        );
+    }
+
+    #[test]
+    fn adaptive_estimator_rejects_nonpositive_or_nonfinite_work() {
+        for work_premium in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let mut estimator = AdaptiveBenefitEstimator::default();
+            assert!(estimator
+                .observe(
+                    Some(AdaptiveBenefitObservation {
+                        reward_premium: 1.0,
+                        work_premium,
+                    }),
+                    0.25,
+                )
+                .is_none());
+            assert!(estimator.premiums_ema.is_none());
+        }
+    }
+
+    #[test]
+    fn adaptive_estimator_alpha_one_recovers_after_missing_evidence() {
+        let mut estimator = AdaptiveBenefitEstimator::default();
+        estimator.observe(
+            Some(AdaptiveBenefitObservation {
+                reward_premium: -2.0,
+                work_premium: 10.0,
+            }),
+            1.0,
+        );
+        assert_eq!(estimator.observe(None, 1.0), None);
+        assert_eq!(estimator.smoothed_benefit(), None);
+        assert_eq!(
+            estimator.observe(
+                Some(AdaptiveBenefitObservation {
+                    reward_premium: 3.0,
+                    work_premium: 10.0,
+                }),
+                1.0,
+            ),
+            Some(0.3)
         );
     }
 
@@ -2621,12 +3284,17 @@ mod tests {
             adversary.clone(),
         ));
         assert!(path.append_completed_hop(miner.address.clone(), adversary.clone(), miner.clone(),));
+        let registry =
+            Arc::new(ValidatorRegistry::from_wallets([&origin, &adversary, &miner]).unwrap());
         let block = Block::new(
             1,
             0,
             0,
             Block::gen_genesis_block().header.hash,
-            Body::new(vec![tx], vec![path.to_aggregated_signed_paths()]),
+            Body::new(
+                vec![tx],
+                vec![path.to_aggregated_signed_paths(&registry).unwrap()],
+            ),
             miner.clone(),
         )
         .unwrap();
@@ -2635,10 +3303,10 @@ mod tests {
             score_cost_reference: 1.0,
             ..TrailConfig::default()
         };
-        let (mut world, _sender, _receiver) = WorldState::new(
+        let mut world = WorldState::new(
             Block::gen_genesis_block(),
             ConsensusType::Trail,
-            Blockchain::new(Block::gen_genesis_block()),
+            Blockchain::new(Block::gen_genesis_block()).with_validator_registry(registry),
             1,
             5,
             20,
@@ -2690,7 +3358,8 @@ mod tests {
             .try_init();
 
         let blockchain = Blockchain::new(Block::gen_genesis_block());
-        let (world, _world_sender, world_receiver) = WorldState::new(
+        let (_world_sender, world_receiver) = tokio::sync::mpsc::channel(4096);
+        let world = WorldState::new(
             blockchain.get_last_block().clone(),
             ConsensusType::POS,
             Blockchain::new(Block::gen_genesis_block()),
@@ -2729,11 +3398,16 @@ mod tests {
             .is_test(true)
             .try_init();
 
-        let blockchain = Blockchain::new(Block::gen_genesis_block());
-        let (mut world, world_sender, world_receiver) = WorldState::new(
+        let wallet0 = Wallet::new();
+        let wallet1 = Wallet::new();
+        let registry = Arc::new(ValidatorRegistry::from_wallets([&wallet0, &wallet1]).unwrap());
+        let blockchain =
+            Blockchain::new(Block::gen_genesis_block()).with_validator_registry(registry);
+        let (world_sender, world_receiver) = tokio::sync::mpsc::channel(4096);
+        let mut world = WorldState::new(
             blockchain.get_last_block().clone(),
             ConsensusType::POS,
-            Blockchain::new(Block::gen_genesis_block()),
+            blockchain.clone(),
             5,
             5,
             20,
@@ -2759,25 +3433,25 @@ mod tests {
 
         let validators = world.validators.clone();
         let current_slot = world.current_slot.clone();
-        let mut node0 = Node::new(
+        let mut node0 = Node::new_with_wallet(
             0,
             0,
             0,
             blockchain.clone(),
+            wallet0,
             world_sender.clone(),
             1000,
             ConsensusType::Trail,
-            0,
         );
-        let mut node1 = Node::new(
+        let mut node1 = Node::new_with_wallet(
             1,
             0,
             0,
             blockchain,
+            wallet1,
             world_sender.clone(),
             1000,
             ConsensusType::Trail,
-            0,
         );
         let node0_sender = node0.sender.clone();
         let node1_sender = node1.sender.clone();
@@ -2834,7 +3508,16 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         {
             let validators = validators.read().await.clone();
+            assert_eq!(validators.len(), 2);
             info!("validators:{:?}", validators);
+        }
+        for address in [node0_wallet.address.clone(), Wallet::new().address] {
+            world_sender
+                .send(Message::new_receive_become_validator_msg(Validator::new(
+                    address, 999.0, 999.0,
+                )))
+                .await
+                .unwrap();
         }
 
         //send seed
@@ -2850,6 +3533,11 @@ mod tests {
         {
             let current_slot = current_slot.read().await.clone();
             info!("current_slot:{:?}", current_slot);
+        }
+        {
+            let validators = validators.read().await;
+            assert_eq!(validators.len(), 2);
+            assert!(validators.iter().all(|validator| validator.stake == 1.0));
         }
 
         //node0发送交易

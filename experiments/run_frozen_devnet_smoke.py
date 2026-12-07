@@ -17,9 +17,11 @@ import urllib.request
 from pathlib import Path
 
 from frozen_devnet_acceptance import MODES, artifact_checks, report, static_checks
+from trail_devnet_runner import evidence_transaction_hash, execution_transaction_hash
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PACKAGE = Path(os.environ.get("TRAIL_ETHEREUM_PACKAGE", "/tmp/ethereum-package"))
 DEFAULT_OUTPUT_ROOT = ROOT / "results" / "raw" / "frozen_v1_devnet"
 DEFAULT_REPORT = ROOT / "results" / "processed" / "frozen_v1_devnet_smoke.json"
 DEFAULT_ARGS_ROOT = ROOT / "results" / "raw" / "frozen_v1_devnet_args"
@@ -102,7 +104,7 @@ def _git_state(path: Path) -> dict:
 
 
 def collect_build_provenance(package: Path | None = None) -> dict:
-    package = package or Path("/home/wujian/ethereum-package")
+    package = package or DEFAULT_PACKAGE
     provenance = {
         "source_commit": capture(["git", "rev-parse", "HEAD"]),
         "source": _git_state(ROOT),
@@ -220,8 +222,10 @@ def enrich_irrecoverable_costs(summary_path: Path) -> None:
             message = json.loads(response.read())["data"]["message"]
         body = message.get("body", {})
         inline = body.get("trail_evidence_records") or body.get("trailEvidenceRecords") or []
+        execution = body.get("execution_payload") or body.get("executionPayload") or {}
+        transaction_hashes = [execution_transaction_hash(tx) for tx in execution.get("transactions", [])]
         costs = {
-            (str(item.get("tx_hash", "")).lower(), int(item.get("epoch", 0))): int(
+            (evidence_transaction_hash(item, transaction_hashes), int(item.get("epoch", 0))): int(
                 item.get("irrecoverable_cost_wei", 0)
             )
             for item in inline
@@ -379,7 +383,7 @@ def main() -> int:
     parser.add_argument(
         "--package",
         type=Path,
-        default=Path(os.environ.get("TRAIL_ETHEREUM_PACKAGE", "/tmp/ethereum-package")),
+        default=DEFAULT_PACKAGE,
         help="Local ethpandaops/ethereum-package checkout",
     )
     parser.add_argument("--modes", default=",".join(MODES), help="Comma-separated subset of baseline,pathobs,trail")

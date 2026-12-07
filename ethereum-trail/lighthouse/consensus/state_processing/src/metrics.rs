@@ -83,6 +83,22 @@ pub static TRAIL_INLINE_EVIDENCE_VERIFY_SECONDS: LazyLock<Result<Histogram>> =
         )
     });
 
+pub static TRAIL_PATH_BLS_VERIFY_SECONDS: LazyLock<Result<Histogram>> = LazyLock::new(|| {
+    try_create_histogram_with_buckets(
+        "trail_path_bls_verify_seconds",
+        "BLS aggregate_verify time for one inline TRAIL path signature",
+        exponential_buckets(0.0001, 1.12, 64),
+    )
+});
+
+pub static TRAIL_BLOCK_BLS_VERIFY_SECONDS: LazyLock<Result<Histogram>> = LazyLock::new(|| {
+    try_create_histogram_with_buckets(
+        "trail_block_bls_verify_seconds",
+        "Sum of BLS aggregate_verify times for one block's valid inline TRAIL paths",
+        exponential_buckets(0.001, 1.12, 80),
+    )
+});
+
 pub static TRAIL_EVIDENCE_EPOCH_VALID_PATHS: LazyLock<Result<IntGaugeVec>> =
     LazyLock::new(|| {
         try_create_int_gauge_vec(

@@ -1,0 +1,28 @@
+{
+  "arch": "x86_64",
+  "benchmark_driver_threads": 1,
+  "build_mode": "release",
+  "chain_id": 7032030,
+  "cpu_model": "AMD Ryzen 9 9955HX 16-Core Processor",
+  "ecdsa_in_timers": false,
+  "epoch": 7,
+  "hops": [
+    1,
+    2,
+    4,
+    6,
+    8,
+    16
+  ],
+  "host_logical_cpus": 32,
+  "os": "linux",
+  "percentile_method": "nearest_rank",
+  "process_available_parallelism": 1,
+  "process_cpu_affinity": "2",
+  "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+  "samples_per_operation": 1000,
+  "verification_api": "Wallet::bls_aggregated_verify_parsed / BLST aggregate_verify",
+  "verification_cache": false,
+  "warmups_per_operation": 50,
+  "workload": "TRAIL bidirectional multi-message hop certificate"
+}

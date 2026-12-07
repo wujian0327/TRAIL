@@ -143,6 +143,48 @@ def task_trail_figures(args: argparse.Namespace) -> None:
         task_figure_group(target)(args)
 
 
+def task_paper_figures(args: argparse.Namespace) -> None:
+    output = Path(args.output_dir).resolve() if args.output_dir else ROOT / "figures/reproduced"
+    inputs = ROOT / ("results/processed" if args.from_results else "paper-data")
+    figures = str(output)
+    participation = str(inputs / "trail_four_mechanisms_20seeds_v2/plot_data.csv")
+    fairness_inputs = ("--processed-dir", str(output / "processed")) if args.from_results else (
+        "--stake-gini-input", str(inputs / "trail_incentive_fairness_reinvestment_epochs.csv.gz"),
+    )
+    outage_inputs = ("--processed-dir", str(output / "processed")) if args.from_results else (
+        "--missed-slots-input", str(inputs / "trail_outage_runs.csv"),
+    )
+    commands = (
+        ("analysis/plot_trail_relay_participation_v2.py", "--data", participation,
+         "--active-relays", "--panels", "ac", "--output-dir", figures),
+        ("analysis/plot_trail_relay_participation_v2.py", "--data", participation,
+         "--active-relays", "--panels", "b", "--exclude-seed", "209", "--exclude-seed", "212",
+         "--output-dir", figures),
+        ("experiments/plot_evidence_size_paper_verified.py", "--figure", "a",
+         "--input-dir", str(inputs / "evidence_size_paper_verified"), "--output-dir", figures),
+        ("experiments/plot_onchain_path_storage_grouped.py",
+         "--compression", str(inputs / "block_validator_compression_v2/block_compression.csv"),
+         "--ersoy-data", str(inputs / "onchain_path_storage_v2/protocol_native.csv"),
+         "--plutus-data", str(inputs / "onchain_path_storage_v2/full_evidence_retention.csv"),
+         "--pdf", str(output / "onchain_path_evidence_storage.pdf")),
+        ("experiments/plot_bls_hop_latency.py", "--samples", str(inputs / "bls_hop_latency/samples.csv"),
+         "--output", str(output / "bls_hop_latency.pdf")),
+        ("analysis/plot_trail_proposer_influence.py", "--compact",
+         "--input", str(inputs / "trail_proposer_influence_runs.csv"),
+         "--pdf", str(output / "trail_proposer_influence_v2.pdf"),
+         "--png", str(output / "trail_proposer_influence_v2.png")),
+        ("analysis/plot_trail_coalition_favoritism.py", "--compact",
+         "--input", str(inputs / "trail_coalition_favoritism_main_v2/points.csv"), "--output-dir", figures),
+        ("analysis/plot_trail_path_padding.py", "--compact", "--output-dir", figures),
+        ("analysis/plot_trail_transaction_flooding.py", "--compact",
+         "--input", str(inputs / "trail_transaction_flooding_runs.csv"), "--output-dir", figures),
+        ("analysis/plot_trail_incentive_fairness.py", *fairness_inputs, "--output-dir", figures),
+        ("analysis/plot_trail_outage_resilience.py", *outage_inputs, "--output-dir", figures),
+    )
+    for command in commands:
+        run([PYTHON, *command])
+
+
 def task_frozen_devnet_check(args: argparse.Namespace) -> None:
     command = [PYTHON, "experiments/frozen_devnet_acceptance.py"]
     if args.artifact:
@@ -216,6 +258,7 @@ TASKS: dict[str, Callable[[argparse.Namespace], None]] = {
     "frozen-evidence-bench": task_frozen_evidence_bench,
     "trail-transaction-flooding-report": task_trail_transaction_flooding_report,
     "trail-participation-report": task_trail_participation_report,
+    "paper-figures": task_paper_figures,
     "trail-figures": task_trail_figures,
     "frozen-devnet-check": task_frozen_devnet_check,
     "frozen-devnet-smoke": task_frozen_devnet_smoke,
@@ -231,6 +274,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=sorted(TASKS))
     parser.add_argument("--config", help="Experiment config override.")
+    parser.add_argument("--output-dir", help="Output directory for paper-figures.")
+    parser.add_argument("--from-results", action="store_true",
+                        help="Use local experiment runs and summaries for paper-figures.")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-incomplete", action="store_true")

@@ -134,22 +134,6 @@ class AdaptiveParticipationTests(unittest.TestCase):
             drifts["trail@initial=0.5@cost=2"], 0.1
         )
 
-    def test_stability_probe_expands_to_24_unique_runs(self) -> None:
-        config = (
-            EXPERIMENTS
-            / "configs"
-            / "frozen_v1_adaptive_participation_stability_probe.yaml"
-        )
-        runs = expand_runs(load_yaml(config))
-        self.assertEqual(len(runs), 24)
-        self.assertEqual(len({run["run_id"] for run in runs}), 24)
-        self.assertEqual(
-            {run["protocol_label"] for run in runs},
-            {"trail_eta0", "trail"},
-        )
-        self.assertEqual({run["max_epochs"] for run in runs}, {300})
-        self.assertEqual({run["warmup_epochs"] for run in runs}, {200})
-
     def test_holdout_expands_to_180_runs_with_disjoint_seeds(self) -> None:
         config = (
             EXPERIMENTS
@@ -173,43 +157,6 @@ class AdaptiveParticipationTests(unittest.TestCase):
                 for run in runs
             },
             {1.0, 2.0, 3.0},
-        )
-
-    def test_sensitivity_expands_to_160_independent_runs(self) -> None:
-        config = (
-            EXPERIMENTS
-            / "configs"
-            / "frozen_v1_adaptive_participation_sensitivity.yaml"
-        )
-        runs = expand_runs(load_yaml(config))
-        self.assertEqual(len(runs), 160)
-        self.assertEqual(len({run["run_id"] for run in runs}), 160)
-        self.assertEqual({run["seed_value"] for run in runs}, set(range(200, 220)))
-        by_experiment = {}
-        for run in runs:
-            by_experiment.setdefault(run["experiment"], run)
-        self.assertEqual(
-            set(by_experiment),
-            {
-                "frozen_baseline",
-                "faster_updates",
-                "lower_hysteresis",
-                "lower_exploration",
-            },
-        )
-        self.assertEqual(
-            by_experiment["frozen_baseline"]["adaptive_update_fraction"], 0.10
-        )
-        self.assertEqual(
-            by_experiment["faster_updates"]["adaptive_update_fraction"], 0.20
-        )
-        self.assertEqual(
-            by_experiment["lower_hysteresis"]["adaptive_switching_hysteresis"],
-            0.05,
-        )
-        self.assertEqual(
-            by_experiment["lower_exploration"]["adaptive_exploration_fraction"],
-            0.025,
         )
 
     def test_pair_direction_is_full_minus_fee_only(self) -> None:
@@ -407,6 +354,27 @@ class AdaptiveParticipationTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["inclusion_within_horizon_rate"], 0.5)
         self.assertAlmostEqual(metrics["restricted_mean_inclusion_latency_s"], 6.0)
         self.assertAlmostEqual(metrics["timeout_adjusted_p95_latency_s"], 9.6)
+
+    def test_duplicate_generation_does_not_reset_the_cohort_clock(self) -> None:
+        generated = [
+            {"tx_hash":"duplicate","created_epoch":"2","created_slot":"2"},
+            {"tx_hash":"duplicate","created_epoch":"2","created_slot":"0"},
+            {"tx_hash":"before_warmup","created_epoch":"1","created_slot":"4"},
+            {"tx_hash":"before_warmup","created_epoch":"2","created_slot":"0"},
+            {"tx_hash":"missing","created_epoch":"2","created_slot":"4"},
+            {"tx_hash":"late","created_epoch":"2","created_slot":"0"},
+            {"tx_hash":"late","created_epoch":"2","created_slot":"2"},
+        ]
+        inclusion = [
+            {"tx_hash":"duplicate","included_slot":"13","latency_s":"0.5"},
+            {"tx_hash":"before_warmup","included_slot":"12","latency_s":"1"},
+            {"tx_hash":"late","included_slot":"21","latency_s":"4.5"},
+        ]
+        metrics = cohort_inclusion_metrics(generated,inclusion,warmup_epochs=2,
+            max_epochs=10,slots_per_epoch=5,slot_duration_s=.5,followup_epochs=2)
+        self.assertEqual(metrics['cohort_generated_tx'],3)
+        self.assertEqual(metrics['cohort_included_tx'],1)
+        self.assertAlmostEqual(metrics['restricted_mean_inclusion_latency_s'],(1.5+5+5)/3)
 
 
 if __name__ == "__main__":

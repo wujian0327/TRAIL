@@ -5,6 +5,7 @@
 *.dot
 *.png
 *.json
+!/experiments/golden/pre_withholding_runs.json
 *.csv
 blockchain.txt
 blockchain.json
@@ -19,6 +20,10 @@ back/*
 !figures/devnet_delay_load.pdf
 .codex
 .DS_Store
+/.venv/
+/.env
+/.env.*
+/figures/reproduced/
 *.svg
 /tmp
 /clients/
@@ -26,6 +31,8 @@ back/*
 results
 result
 /trail-artifact/
+!/paper-data/**/*.csv
+!/paper-data/bls_hop_latency/environment.json
 
 # Vendored Ethereum client forks should be tracked as source, including their
 # JSON fixtures, SVG assets, patches, and GitHub metadata.

@@ -3,6 +3,7 @@ use crate::blockchain::path::{AggregatedSignedPaths, TransactionPaths};
 use crate::blockchain::transaction::Transaction;
 use crate::blockchain::{BlockChainError, Blockchain};
 use crate::consensus::{ConsensusType, RandaoSeed, Validator};
+use crate::network::coalition::{CandidatePool, GenerationCompletion, PaymentLedger};
 use crate::network::message::Message;
 use crate::network::world_state::logical_tx_metadata;
 use crate::network::RelayProfile;
@@ -33,6 +34,8 @@ pub struct Node {
     pub neighbors: Vec<Neighbor>,
     pub world_state_sender: Sender<Message>,
     pub transaction_paths_cache: Arc<RwLock<HashMap<String, Arc<TransactionPaths>>>>,
+    pub coalition_candidates: Option<CandidatePool>,
+    pub coalition_payments: Option<PaymentLedger>,
     pub node_type: NodeType,
     pub sybil_nodes: Vec<Node>,
     pub is_online: bool,
@@ -43,7 +46,9 @@ pub struct Node {
     pub offline_until_epoch: Option<u64>,
     pub offline_probability: f64,
     pub sync_in_progress: bool,
-    pub transaction_fee: f64,      // 交易手续费
+    pub transaction_fee: f64, // 交易手续费
+    pub irrecoverable_cost: Option<f64>,
+    pub initial_liquid_balance: Option<f64>,
     pub balance: f64,              // 账户余额
     pub max_tx_per_block: usize,   // 每个区块最大交易数量
     pub consensus: ConsensusType,  // 共识算法类型
@@ -109,6 +114,8 @@ impl Node {
             sender,
             receiver,
             transaction_paths_cache: Arc::new(RwLock::new(HashMap::new())),
+            coalition_candidates: None,
+            coalition_payments: None,
             neighbors: Vec::new(),
             world_state_sender,
             node_type: NodeType::Honest,
@@ -120,6 +127,8 @@ impl Node {
             offline_probability: 0.1,
             sync_in_progress: false,
             transaction_fee: 0.0,
+            irrecoverable_cost: None,
+            initial_liquid_balance: None,
             balance: 0.0,
             max_tx_per_block,
             consensus,
@@ -152,6 +161,8 @@ impl Node {
             sender,
             receiver,
             transaction_paths_cache: Arc::new(RwLock::new(HashMap::new())),
+            coalition_candidates: None,
+            coalition_payments: None,
             neighbors: Vec::new(),
             world_state_sender,
             node_type: NodeType::Honest,
@@ -163,6 +174,8 @@ impl Node {
             offline_probability: 0.1,
             sync_in_progress: false,
             transaction_fee: 0.0,
+            irrecoverable_cost: None,
+            initial_liquid_balance: None,
             balance: 0.0,
             max_tx_per_block,
             consensus,
@@ -216,6 +229,8 @@ impl Node {
             sender,
             receiver,
             transaction_paths_cache: Arc::new(RwLock::new(HashMap::new())),
+            coalition_candidates: None,
+            coalition_payments: None,
             neighbors: Vec::new(),
             world_state_sender,
             node_type: NodeType::Sybil,
@@ -227,6 +242,8 @@ impl Node {
             offline_probability: 0.1,
             sync_in_progress: false,
             transaction_fee: 0.0,
+            irrecoverable_cost: None,
+            initial_liquid_balance: None,
             balance: 0.0,
             max_tx_per_block,
             consensus,
@@ -284,6 +301,13 @@ impl Node {
         }
     }
 
+    pub(crate) fn set_initial_blockchain(&mut self, blockchain: &Blockchain) {
+        self.blockchain = Arc::new(RwLock::new(blockchain.clone()));
+        for sybil in &mut self.sybil_nodes {
+            sybil.set_initial_blockchain(blockchain);
+        }
+    }
+
     pub async fn generate_block(&self, epoch: u64, slot: u64) -> Result<Block, BlockError> {
         let transaction_paths_to_pack = {
             let transaction_paths_cache = self.transaction_paths_cache.read().await;
@@ -311,35 +335,25 @@ impl Node {
                 .map(|&x| x.clone())
                 .collect();
 
-            drop(blockchain);
-            drop(transaction_paths_cache);
-
-            // 4. 更新缓存：移除已打包的交易
-            if !to_pack.is_empty() {
-                let mut cache_write = self.transaction_paths_cache.write().await;
-                for tx in &to_pack {
-                    cache_write.remove(&tx.transaction.hash);
-                }
-            }
-
             to_pack
         };
 
-        let mut transactions: Vec<Transaction> =
-            Vec::with_capacity(transaction_paths_to_pack.len());
+        let mut transactions = Vec::with_capacity(transaction_paths_to_pack.len());
         let mut paths: Vec<AggregatedSignedPaths> =
             Vec::with_capacity(transaction_paths_to_pack.len());
 
-        for x in transaction_paths_to_pack {
-            transactions.push(x.transaction.clone());
-            paths.push(x.to_aggregated_signed_paths());
+        let (last_index, last_hash, registry) = {
+            let blockchain = self.blockchain.read().await;
+            (
+                blockchain.get_last_index(),
+                blockchain.get_last_hash(),
+                blockchain.validator_registry().clone(),
+            )
+        };
+        for transaction_paths in transaction_paths_to_pack {
+            paths.push(transaction_paths.to_aggregated_signed_paths(&registry)?);
+            transactions.push(transaction_paths.transaction.clone());
         }
-
-        // 获取需要的信息后再释放读锁
-        let blockchain = self.blockchain.read().await;
-        let last_index = blockchain.get_last_index();
-        let last_hash = blockchain.get_last_hash();
-        drop(blockchain);
 
         let body = Body::new(transactions, paths);
         let new_block = {
@@ -363,6 +377,13 @@ impl Node {
                 error!("Node[{}] error :{}", self.index, e);
                 return Err(BlockError::InvalidBlock);
             };
+        }
+
+        if !new_block.body.transactions.is_empty() {
+            let mut cache = self.transaction_paths_cache.write().await;
+            for transaction in &new_block.body.transactions {
+                cache.remove(&transaction.hash);
+            }
         }
 
         Ok(new_block)
@@ -416,6 +437,20 @@ impl Node {
 
     pub fn set_transaction_fee(&mut self, fee: f64) {
         self.transaction_fee = fee;
+    }
+
+    pub fn set_irrecoverable_cost(&mut self, cost: Option<f64>) {
+        self.irrecoverable_cost = cost;
+        for sybil in &mut self.sybil_nodes {
+            sybil.set_irrecoverable_cost(cost);
+        }
+    }
+
+    pub fn set_initial_liquid_balance(&mut self, balance: Option<f64>) {
+        self.initial_liquid_balance = balance;
+        for sybil in &mut self.sybil_nodes {
+            sybil.set_initial_liquid_balance(balance);
+        }
     }
 
     pub fn set_balance(&mut self, balance: f64) {
@@ -562,14 +597,36 @@ impl Node {
                         }
                     }
 
-                    {
+                    let already_cached = {
                         let transactions_cache = self.transaction_paths_cache.read().await;
+                        transactions_cache.contains_key(&tx_hash)
+                    };
+                    if already_cached {
+                        if let Some(pool) = &self.coalition_candidates {
+                            let mut window = pool.lock().await;
+                            if window.collecting {
+                                window.already_committed += 1;
+                            }
+                        }
+                        continue;
+                    }
 
-                        if transactions_cache.contains_key(&tx_hash) {
+                    if let Some(pool) = &self.coalition_candidates {
+                        let mut window = pool.lock().await;
+                        if window.offer(transaction_paths.clone(), &self.wallet.address) {
+                            continue;
+                        }
+                        // A builder may have committed this transaction while
+                        // this handler waited for the window lock.
+                        if self
+                            .transaction_paths_cache
+                            .read()
+                            .await
+                            .contains_key(&tx_hash)
+                        {
                             continue;
                         }
                     }
-
                     let mut received_transaction_paths = (*transaction_paths).clone();
                     if !received_transaction_paths.complete_pending_hop(self.wallet.clone()) {
                         debug!(
@@ -766,15 +823,23 @@ impl Node {
                 Message::GenerateTransactionPaths {
                     to,
                     self_generated_attack,
+                    generation_ack,
                 } => {
+                    let mut completion = GenerationCompletion::new(generation_ack);
                     // 检查余额是否充足
-                    let total_transaction_cost = 2.0 * self.transaction_fee;
+                    let irrecoverable_cost =
+                        self.irrecoverable_cost.unwrap_or(self.transaction_fee);
+                    let total_transaction_cost = self.transaction_fee + irrecoverable_cost;
                     if !self.deduct_balance(total_transaction_cost) {
                         warn!(
                             "Node[{}] insufficient balance: {} < {}",
                             self.index, self.balance, total_transaction_cost
                         );
                         continue;
+                    }
+                    if let Some(payments) = &self.coalition_payments {
+                        *payments.lock().unwrap().entry(self.epoch).or_insert(0.0) +=
+                            total_transaction_cost;
                     }
 
                     // 扣除余额后，只同步账户余额；经济 stake 不随交易费变化
@@ -786,10 +851,11 @@ impl Node {
                         ))
                         .await;
 
-                    let mut transaction = Transaction::with_fee_and_attack_marker(
+                    let mut transaction = Transaction::with_costs_and_attack_marker(
                         to,
                         0,
                         self.transaction_fee,
+                        irrecoverable_cost,
                         self.wallet.clone(),
                         self_generated_attack,
                     );
@@ -912,6 +978,7 @@ impl Node {
                             ));
                         });
                     }
+                    completion.generated = true;
                 }
                 Message::SendRandaoSeed => {
                     let seed = RandaoSeed::generate_seed();
@@ -939,7 +1006,7 @@ impl Node {
                         .copied()
                         .unwrap_or(self.balance); // 如果没有在 stake_map 中找到，保持当前 balance
 
-                    self.set_balance(my_stake);
+                    self.set_balance(self.initial_liquid_balance.unwrap_or(my_stake));
 
                     info!(
                         "Node[{}] with address[{}] becomes validator with stake {} and pow power {}",
@@ -1389,6 +1456,7 @@ mod tests {
     use crate::blockchain::block::Body;
     use crate::blockchain::path::TransactionPaths;
     use crate::blockchain::transaction::Transaction;
+    use crate::consensus::ValidatorRegistry;
     use crate::wallet::Wallet;
     use std::time::Duration;
 
@@ -1405,6 +1473,10 @@ mod tests {
         let wallet2 = Wallet::new();
         let wallet3 = Wallet::new();
         let miner = Wallet::new();
+        let registry = Arc::new(
+            ValidatorRegistry::from_wallets([&wallet, &wallet2, &wallet3, &miner]).unwrap(),
+        );
+        let blockchain = blockchain.with_validator_registry(registry.clone());
         let transaction = Transaction::new("123".to_string(), 32, wallet.clone());
         let mut transaction_paths = TransactionPaths::new(transaction.clone());
         transaction_paths.add_path(wallet2.address.clone(), wallet);
@@ -1416,7 +1488,9 @@ mod tests {
 
         let body = Body::new(
             vec![transaction],
-            vec![transaction_paths.to_aggregated_signed_paths()],
+            vec![transaction_paths
+                .to_aggregated_signed_paths(&registry)
+                .unwrap()],
         );
         let block = Block::new(
             blockchain.get_last_index() + 1,
@@ -1467,6 +1541,10 @@ mod tests {
         let wallet1 = Wallet::new();
         let wallet2 = Wallet::new();
         let wallet3 = Wallet::new();
+        let registry = Arc::new(
+            ValidatorRegistry::from_wallets([&wallet0, &wallet1, &wallet2, &wallet3]).unwrap(),
+        );
+        let blockchain = blockchain.with_validator_registry(registry);
         let mut node0 = Node::new_with_wallet(
             0,
             0,
@@ -1623,6 +1701,63 @@ mod tests {
 
         assert!(!node.deduct_balance(10.0));
         assert_eq!(node.get_balance(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn generated_transaction_charges_independent_cost_without_changing_stake() {
+        for (cost, expected_g, expected_charge) in
+            [(None, 0.001, 0.002), (Some(0.0001), 0.0001, 0.0011)]
+        {
+            let (world_tx, mut world_rx) = tokio::sync::mpsc::channel(16);
+            let bc = Blockchain::new(Block::gen_genesis_block());
+            let mut node = Node::new(0, 0, 0, bc, world_tx, 100, ConsensusType::Trail, 77);
+            node.set_transaction_fee(0.001);
+            node.set_irrecoverable_cost(cost);
+            node.set_initial_liquid_balance(Some(1.0));
+            let cache = node.transaction_paths_cache.clone();
+            let sender = node.sender.clone();
+            let stakes = HashMap::from([(node.get_address(), 0.01)]);
+            let handle = tokio::spawn(async move {
+                node.run().await;
+            });
+            sender
+                .send(Message::new_become_validator_msg(stakes))
+                .await
+                .unwrap();
+            sender
+                .send(Message::new_generate_transaction_path_msg(
+                    "receiver".into(),
+                ))
+                .await
+                .unwrap();
+            let mut saw_stake = false;
+            let mut saw_charge = false;
+            loop {
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), world_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                match message {
+                    Message::ReceiveBecomeValidator(validator) => {
+                        assert_eq!(validator.stake, 0.01);
+                        saw_stake = true;
+                    }
+                    Message::UpdateAccountBalance { new_balance, .. } => {
+                        assert!((new_balance - (1.0 - expected_charge)).abs() < 1e-12);
+                        saw_charge = true;
+                    }
+                    Message::RecordGeneratedTransaction { .. } => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_stake && saw_charge);
+            let cache = cache.read().await;
+            let transaction = &cache.values().next().unwrap().transaction;
+            assert_eq!(transaction.fee, 0.001);
+            assert_eq!(transaction.irrecoverable_cost, expected_g);
+            handle.abort();
+        }
     }
 
     #[test]

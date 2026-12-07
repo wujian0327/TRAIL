@@ -1,0 +1,5 @@
+placement,withholding_pct,net_income_change_tokens,net_income_ci95_tokens,honest_contribution_change_pct,honest_contribution_ci95_pct,inclusion_pct,missed_slot_pct,p95_inclusion_latency_s,p95_inclusion_latency_ci95_s
+Random,50,-0.134,0.126,+1.29,0.40,97.272,0.000,1.100,0.003
+Random,100,-0.033,0.170,+2.57,0.69,97.104,0.000,1.107,0.005
+High-betw.,50,-0.077,0.091,-5.94,0.93,97.267,0.000,1.101,0.002
+High-betw.,100,-0.089,0.177,-12.83,1.34,97.181,0.000,1.107,0.003
